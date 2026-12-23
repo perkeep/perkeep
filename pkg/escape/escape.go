@@ -18,6 +18,25 @@ func QueryUnescapeAppend(base, s []byte) ([]byte, error) {
 	return unescapeAppend(base, s, encodeQueryComponent)
 }
 
+// QueryEscapeAppend is like net/url.QueryEscape, but appends the escaped
+// result to base.
+func QueryEscapeAppend(base []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == ' ':
+			base = append(base, '+')
+		case shouldEscape(c, encodeQueryComponent):
+			base = append(base, '%', upperhex[c>>4], upperhex[c&15])
+		default:
+			base = append(base, c)
+		}
+	}
+	return base
+}
+
+const upperhex = "0123456789ABCDEF"
+
 type encoding int
 
 const (
