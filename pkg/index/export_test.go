@@ -76,7 +76,7 @@ func (c *Corpus) SetClaims(pn blob.Ref, claims []*camtypes.Claim) {
 		}
 		pm.Claims = append(pm.Claims, pcl)
 	}
-	pm.restoreInvariants(c.keyId, &c.claimAttrs)
+	pm.restoreInvariants(c, &c.claimAttrs)
 	c.permanodes[pn] = pm
 }
 

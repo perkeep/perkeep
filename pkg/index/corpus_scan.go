@@ -20,6 +20,7 @@ import (
 	"context"
 	"maps"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -70,6 +71,7 @@ func (c *Corpus) newScanWorker() *Corpus {
 	w.logger = c.logger
 	w.building = true
 	w.blobs = c.blobs
+	w.extraMetas = c.extraMetas
 	w.keyId = c.keyId
 	return w
 }
@@ -129,7 +131,7 @@ func (c *Corpus) scanRest(s sorted.KeyValue) error {
 			// its permanodes, so they can be put in order now. The
 			// parent corpus's deletion map is complete and read-only.
 			for _, pm := range w.permanodes {
-				if err := pm.restoreInvariants(c.keyId, &w.claimAttrs, c.IsDeleted); err != nil {
+				if err := pm.restoreInvariants(c, &w.claimAttrs, c.IsDeleted); err != nil {
 					return err
 				}
 			}
@@ -173,6 +175,7 @@ func (c *Corpus) mergeScanWorkers(workers []*Corpus) {
 			for _, cl := range pm.Claims {
 				cl.attr = remap[cl.attr]
 			}
+			pm.Claims = slices.Clip(pm.Claims)
 		}
 	}
 	mergeDisjoint(&c.files, workers, func(w *Corpus) map[blob.Ref]camtypes.FileInfo { return w.files })
@@ -194,7 +197,11 @@ func (c *Corpus) mergeScanWorkers(workers []*Corpus) {
 	for _, w := range workers {
 		for br, claims := range w.claimBack {
 			// The order of a claimBack slice doesn't matter.
-			c.claimBack[br] = append(c.claimBack[br], claims...)
+			if dst, ok := c.claimBack[br]; ok {
+				c.claimBack[br] = append(dst, claims...)
+			} else {
+				c.claimBack[br] = claims
+			}
 		}
 		for nodeType, pns := range w.permanodesSetByNodeType {
 			if dst, ok := c.permanodesSetByNodeType[nodeType]; ok {

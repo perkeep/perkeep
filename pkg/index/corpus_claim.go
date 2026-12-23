@@ -30,6 +30,78 @@ import (
 // Zero means an empty claim type.
 type claimTypeID uint16
 
+const extraMetaIDFlag = uint32(1) << 31
+
+// extraMetaTable interns metadata records for blob references that have no
+// meta row, such as references created from public claims. It is shared by
+// scan workers and the parent corpus so IDs stay valid across merges.
+type extraMetaTable struct {
+	mu    sync.RWMutex
+	byRef map[blob.Ref]extraMetaEntry
+	list  []*corpusBlobMeta
+}
+
+type extraMetaEntry struct {
+	bm *corpusBlobMeta
+	id uint32
+}
+
+func newExtraMetaTable() *extraMetaTable {
+	return &extraMetaTable{}
+}
+
+func (t *extraMetaTable) intern(br blob.Ref) (*corpusBlobMeta, uint32) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e, ok := t.byRef[br]; ok {
+		return e.bm, e.id
+	}
+	bm := &corpusBlobMeta{Ref: br}
+	t.list = append(t.list, bm)
+	id := extraMetaIDFlag | uint32(len(t.list))
+	if t.byRef == nil {
+		t.byRef = make(map[blob.Ref]extraMetaEntry)
+	}
+	t.byRef[br] = extraMetaEntry{bm: bm, id: id}
+	return bm, id
+}
+
+func (t *extraMetaTable) meta(id uint32) *corpusBlobMeta {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	idx := (id &^ extraMetaIDFlag) - 1
+	if idx >= uint32(len(t.list)) {
+		return nil
+	}
+	return t.list[idx]
+}
+
+func (c *Corpus) metaForRef(br blob.Ref) (*corpusBlobMeta, uint32) {
+	if !br.Valid() {
+		return nil, 0
+	}
+	if bm, id := c.blobs.getID(br); bm != nil {
+		return bm, id
+	}
+	if c.extraMetas == nil {
+		c.extraMetas = newExtraMetaTable()
+	}
+	return c.extraMetas.intern(br)
+}
+
+func (c *Corpus) metaByID(id uint32) *corpusBlobMeta {
+	if id == 0 {
+		return nil
+	}
+	if id&extraMetaIDFlag != 0 {
+		if c.extraMetas == nil {
+			return nil
+		}
+		return c.extraMetas.meta(id)
+	}
+	return c.blobs.meta(id)
+}
+
 const (
 	claimTypeSetAttribute claimTypeID = iota + 1
 	claimTypeAddAttribute
@@ -194,7 +266,7 @@ func (t compactTime) after(at time.Time) bool {
 }
 
 // corpusClaim is the compact, long-lived representation of a camtypes.Claim.
-// On 64-bit platforms it is 64 bytes, down from 144 bytes for camtypes.Claim.
+// On 64-bit platforms it is 56 bytes, down from 144 bytes for camtypes.Claim.
 // Records are allocated by Corpus.allocClaim from claimArena slabs, so pointers
 // to them are stable and can be shared by PermanodeMeta.Claims and claimBack
 // without one heap object per claim.
@@ -202,9 +274,10 @@ func (t compactTime) after(at time.Time) bool {
 // Fields and ownership:
 //   - value is the claim value string; attr is an ID into Corpus.claimAttrs
 //     (zero is the empty attribute); typ is a claimTypeID; date is a compactTime.
-//   - blobRef, signer, and permanode point at shared corpusBlobMeta records.
-//     They may be nil for invalid or zero refs supplied through the public
-//     conversion helper; ref() returns a zero blob.Ref for nil.
+//   - blobRef points at a shared corpusBlobMeta record and may be nil for an
+//     invalid or zero ref. signerID and permanodeID are metadata IDs resolved
+//     through Corpus.metaByID: zero means nil, an unmarked ID indexes
+//     Corpus.blobs, and an extraMetaIDFlag ID indexes Corpus.extraMetas.
 //   - multiIndex is the child ordinal within a multi-claim envelope. It is stored
 //     in uint16; claim rows with larger ordinals are rejected by the parser.
 //   - Target is not stored here because indexed claim rows do not encode it.
@@ -217,6 +290,9 @@ func (t compactTime) after(at time.Time) bool {
 //     claim's attr ID to the parent table before the worker is discarded.
 //   - Ref ordering and equality use the referenced blob.Ref values, never the
 //     pointer identities; separate workers may allocate equal Ref records.
+//   - Metadata IDs must resolve through the same Corpus meta tables that
+//     created the claim. Scan workers share the parent's blobs arena and
+//     extraMetas table, so IDs remain valid after merging workers.
 //   - Claims are immutable after publication, except for that one-time attr ID
 //     remap in mergeScanWorkers. Sorting reorders []*corpusClaim, not records.
 //   - The date's sec/nsec identify the instant for comparison and replay; offset
@@ -230,17 +306,17 @@ func (t compactTime) after(at time.Time) bool {
 //     so published records are never mutated.
 //   - claimArena chunks have fixed capacity and never move, so pointers into them
 //     remain valid for the life of the Corpus.
-//   - materialization through Corpus.materializeClaim is required to resolve attr
-//     names, unknown claim types, and targets.
+//   - materialization through Corpus.materializeClaim is required to resolve
+//     attr names, unknown claim types, metadata IDs, and targets.
 type corpusClaim struct {
-	value      string
-	date       compactTime
-	blobRef    *corpusBlobMeta
-	signer     *corpusBlobMeta
-	permanode  *corpusBlobMeta
-	attr       uint32
-	multiIndex uint16
-	typ        claimTypeID
+	value       string
+	date        compactTime
+	blobRef     *corpusBlobMeta
+	signerID    uint32
+	permanodeID uint32
+	attr        uint32
+	multiIndex  uint16
+	typ         claimTypeID
 }
 
 func (bm *corpusBlobMeta) ref() blob.Ref {
@@ -254,8 +330,8 @@ func (c *Corpus) materializeClaim(cl *corpusClaim) camtypes.Claim {
 	out := camtypes.Claim{
 		BlobRef:    cl.blobRef.ref(),
 		MultiIndex: int(cl.multiIndex),
-		Signer:     cl.signer.ref(),
-		Permanode:  cl.permanode.ref(),
+		Signer:     c.metaByID(cl.signerID).ref(),
+		Permanode:  c.metaByID(cl.permanodeID).ref(),
 		Date:       cl.date.time(),
 		Type:       cl.typ.value(),
 		Attr:       c.claimAttrs.name(cl.attr),
@@ -270,39 +346,24 @@ func (c *Corpus) materializeClaim(cl *corpusClaim) camtypes.Claim {
 }
 
 func (c *Corpus) convertPublicClaim(cl *camtypes.Claim) (corpusClaim, *corpusBlobMeta) {
+	blobRef, _ := c.metaForRef(cl.BlobRef)
+	_, signerID := c.metaForRef(cl.Signer)
+	_, permanodeID := c.metaForRef(cl.Permanode)
 	cc := corpusClaim{
-		value:      cl.Value,
-		date:       compactTimeFromTime(cl.Date),
-		blobRef:    c.claimBlobMeta(cl.BlobRef),
-		signer:     c.claimBlobMeta(cl.Signer),
-		permanode:  c.claimBlobMeta(cl.Permanode),
-		attr:       c.claimAttrs.id(cl.Attr),
-		multiIndex: uint16(cl.MultiIndex),
-		typ:        claimTypeIDOf(cl.Type),
+		value:       cl.Value,
+		date:        compactTimeFromTime(cl.Date),
+		blobRef:     blobRef,
+		signerID:    signerID,
+		permanodeID: permanodeID,
+		attr:        c.claimAttrs.id(cl.Attr),
+		multiIndex:  uint16(cl.MultiIndex),
+		typ:         claimTypeIDOf(cl.Type),
 	}
 	var target *corpusBlobMeta
 	if cl.Target.Valid() {
-		target = c.claimBlobMeta(cl.Target)
+		target, _ = c.metaForRef(cl.Target)
 	}
 	return cc, target
-}
-
-func (c *Corpus) claimBlobMeta(br blob.Ref) *corpusBlobMeta {
-	if !br.Valid() {
-		return nil
-	}
-	if bm := c.blobs.get(br); bm != nil {
-		return bm
-	}
-	if bm, ok := c.claimExtraMetas[br]; ok {
-		return bm
-	}
-	if c.claimExtraMetas == nil {
-		c.claimExtraMetas = make(map[blob.Ref]*corpusBlobMeta)
-	}
-	bm := &corpusBlobMeta{Ref: br}
-	c.claimExtraMetas[br] = bm
-	return bm
 }
 
 // claimArena allocates corpusClaim records in slabs so that individual claims
@@ -355,7 +416,7 @@ func (cl corpusClaimPtrsByDate) Less(i, j int) bool {
 func (cl corpusClaimPtrsByDate) Swap(i, j int) { cl[i], cl[j] = cl[j], cl[i] }
 
 // corpusClaimsAttrValue is claimsIntfAttrValue for compact corpus claims.
-func corpusClaimsAttrValue(attrs *claimAttrTable, claims []*corpusClaim, attr string, at time.Time, signerFilter SignerRefSet) string {
+func corpusClaimsAttrValue(c *Corpus, attrs *claimAttrTable, claims []*corpusClaim, attr string, at time.Time, signerFilter SignerRefSet) string {
 	if claims == nil {
 		panic("nil claims argument in corpusClaimsAttrValue")
 	}
@@ -372,7 +433,7 @@ func corpusClaimsAttrValue(attrs *claimAttrTable, claims []*corpusClaim, attr st
 		if cl.attr != attrID || cl.date.after(at) {
 			continue
 		}
-		if len(signerFilter) > 0 && !signerFilter.blobMatches(cl.signer.ref()) {
+		if len(signerFilter) > 0 && !signerFilter.blobMatches(c.metaByID(cl.signerID).ref()) {
 			continue
 		}
 		switch cl.typ {

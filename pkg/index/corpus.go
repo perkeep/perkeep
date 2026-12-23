@@ -65,14 +65,17 @@ type Corpus struct {
 	// It's used as a query cache invalidator.
 	gen int64
 
-	strs      map[string]string          // interned strings
-	brOfStr   map[string]*corpusBlobMeta // blob.Parse fast path
-	brInterns int64                      // blob.Ref -> blob.Ref, via br method
+	strs      map[string]string // interned strings
+	brOfStr   map[string]uint32 // blob text -> metadata ID fast path
+	brInterns int64             // blob.Ref -> blob.Ref, via br method
 
-	claimArena      claimArena
-	claimAttrs      claimAttrTable
-	claimTargets    map[*corpusClaim]*corpusBlobMeta
-	claimExtraMetas map[blob.Ref]*corpusBlobMeta
+	claimArena   claimArena
+	claimAttrs   claimAttrTable
+	claimTargets map[*corpusClaim]*corpusBlobMeta
+
+	// extraMetas holds metadata for refs without a meta row, such as refs in
+	// public claims. Scan workers share this table with the parent.
+	extraMetas *extraMetaTable
 
 	blobs        corpusBlobMap
 	sumBlobBytes int64
@@ -334,13 +337,13 @@ func (m attrValues) cacheAttrClaim(typ claimTypeID, attr, value string) {
 
 // restoreInvariants sorts claims by date and
 // recalculates latest attributes.
-func (pm *PermanodeMeta) restoreInvariants(signers signerFromBlobrefMap, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
+func (pm *PermanodeMeta) restoreInvariants(c *Corpus, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
 	sort.Sort(corpusClaimPtrsByDate(pm.Claims))
-	return pm.replayAttrs(signers, attrs, deleted...)
+	return pm.replayAttrs(c, attrs, deleted...)
 }
 
 // replayAttrs rebuilds attribute caches from an already sorted history.
-func (pm *PermanodeMeta) replayAttrs(signers signerFromBlobrefMap, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
+func (pm *PermanodeMeta) replayAttrs(c *Corpus, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
 	pm.attr = newAttrValues()
 	pm.signerID = ""
 	pm.signers = nil
@@ -348,7 +351,7 @@ func (pm *PermanodeMeta) replayAttrs(signers signerFromBlobrefMap, attrs *claimA
 		if len(deleted) != 0 && deleted[0](cl.blobRef.ref()) {
 			continue
 		}
-		if err := pm.appendAttrClaim(cl, signers, attrs); err != nil {
+		if err := pm.appendAttrClaim(c, cl, attrs); err != nil {
 			return err
 		}
 	}
@@ -358,7 +361,7 @@ func (pm *PermanodeMeta) replayAttrs(signers signerFromBlobrefMap, attrs *claimA
 // fixupLastClaim fixes invariants on the assumption
 // that the all but the last element in Claims are sorted by date
 // and the last element is the only one not yet included in Attrs.
-func (pm *PermanodeMeta) fixupLastClaim(signers signerFromBlobrefMap, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
+func (pm *PermanodeMeta) fixupLastClaim(c *Corpus, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
 	if pm.attr.single != nil {
 		n := len(pm.Claims)
 		if n < 2 || corpusClaimPtrsByDate(pm.Claims).Less(n-2, n-1) {
@@ -366,19 +369,19 @@ func (pm *PermanodeMeta) fixupLastClaim(signers signerFromBlobrefMap, attrs *cla
 			if len(deleted) != 0 && deleted[0](pm.Claims[n-1].blobRef.ref()) {
 				return nil
 			}
-			return pm.appendAttrClaim(pm.Claims[n-1], signers, attrs)
+			return pm.appendAttrClaim(c, pm.Claims[n-1], attrs)
 		}
 	}
-	return pm.restoreInvariants(signers, attrs, deleted...)
+	return pm.restoreInvariants(c, attrs, deleted...)
 }
 
 // appendAttrClaim stores permanode attributes
 // from cl in pm.attr and pm.signer[signerID[cl.Signer]].
 // The caller of appendAttrClaim is responsible for calling
 // it with claims sorted in camtypes.ClaimPtrsByDate order.
-func (pm *PermanodeMeta) appendAttrClaim(cl *corpusClaim, signers signerFromBlobrefMap, attrs *claimAttrTable) error {
-	signerRef := cl.signer.ref()
-	signer, ok := signers[signerRef]
+func (pm *PermanodeMeta) appendAttrClaim(c *Corpus, cl *corpusClaim, attrs *claimAttrTable) error {
+	signerRef := c.metaByID(cl.signerID).ref()
+	signer, ok := c.keyId[signerRef]
 	if !ok {
 		return fmt.Errorf("claim %v has unknown signer %q", cl.blobRef.ref(), signerRef)
 	}
@@ -467,7 +470,7 @@ func newCorpus() *Corpus {
 		deletedBy:               make(map[blob.Ref]blob.Ref),
 		keyId:                   make(map[blob.Ref]string),
 		signerRefs:              make(map[string]SignerRefSet),
-		brOfStr:                 make(map[string]*corpusBlobMeta),
+		brOfStr:                 make(map[string]uint32),
 		fileWholeRef:            make(map[blob.Ref]blob.Ref),
 		fileOfWholeRef:          make(map[blob.Ref]blob.Ref),
 		moreFilesOfWholeRef:     make(map[blob.Ref][]blob.Ref),
@@ -483,6 +486,7 @@ func newCorpus() *Corpus {
 		permanodesSetByNodeType: make(map[string]set.Set[blob.Ref]),
 		dirChildren:             make(map[blob.Ref]map[blob.Ref]struct{}),
 		fileParents:             make(map[blob.Ref]map[blob.Ref]struct{}),
+		extraMetas:              newExtraMetaTable(),
 	}
 	c.permanodesByModtime = &lazySortedPermanodes{
 		c:      c,
@@ -787,7 +791,7 @@ func (c *Corpus) addBlob(ctx context.Context, br blob.Ref, mm *mutationMap) erro
 		}
 	}
 	for pn := range replay {
-		if err := c.permanodes[pn].restoreInvariants(c.keyId, &c.claimAttrs, c.IsDeleted); err != nil {
+		if err := c.permanodes[pn].restoreInvariants(c, &c.claimAttrs, c.IsDeleted); err != nil {
 			return err
 		}
 	}
@@ -824,7 +828,7 @@ func (c *Corpus) replayDeletedClaims(deletes []schema.Claim) error {
 	for _, pm := range c.permanodes {
 		for _, cl := range pm.Claims {
 			if affected[cl.blobRef.ref()] {
-				if err := pm.replayAttrs(c.keyId, &c.claimAttrs, c.IsDeleted); err != nil {
+				if err := pm.replayAttrs(c, &c.claimAttrs, c.IsDeleted); err != nil {
 					return err
 				}
 				break
@@ -901,11 +905,15 @@ func (c *Corpus) mergeClaimRow(k, v []byte) error {
 // have been merged, avoiding quadratic work for out-of-order child rows.
 func (c *Corpus) mergeClaimRowWithFixup(k, v []byte, fixup bool) (blob.Ref, error) {
 	cl, ok := c.kvClaimCompact(k, v)
-	if !ok || cl.permanode == nil || !cl.permanode.Ref.Valid() {
+	if !ok {
+		return blob.Ref{}, fmt.Errorf("bogus claim row: %q -> %q", k, v)
+	}
+	pnMeta := c.metaByID(cl.permanodeID)
+	if pnMeta == nil || !pnMeta.Ref.Valid() {
 		return blob.Ref{}, fmt.Errorf("bogus claim row: %q -> %q", k, v)
 	}
 
-	pn := cl.permanode.Ref
+	pn := pnMeta.Ref
 	pm, ok := c.permanodes[pn]
 	if !ok {
 		pm = new(PermanodeMeta)
@@ -916,12 +924,12 @@ func (c *Corpus) mergeClaimRowWithFixup(k, v []byte, fixup bool) (blob.Ref, erro
 	if !c.building && fixup {
 		// Unless we're still starting up (at which we sort at
 		// the end instead), keep claims sorted and attrs in sync.
-		if err := pm.fixupLastClaim(c.keyId, &c.claimAttrs, c.IsDeleted); err != nil {
+		if err := pm.fixupLastClaim(c, &c.claimAttrs, c.IsDeleted); err != nil {
 			return blob.Ref{}, err
 		}
 	}
 
-	if vbr, ok := c.blobParseString(cl.value); ok {
+	if vbr, ok := c.blobParseOwnedString(cl.value); ok {
 		c.claimBack[vbr] = append(c.claimBack[vbr], pcl)
 	}
 	if nodeTypeID, ok := c.claimAttrs.lookup("camliNodeType"); ok && cl.attr == nodeTypeID {
@@ -1187,23 +1195,43 @@ func (c *Corpus) blobParse(v []byte) (br blob.Ref, ok bool) {
 }
 
 func (c *Corpus) blobMetaParse(v []byte) (bm *corpusBlobMeta, ok bool) {
-	if bm, ok = c.brOfStr[string(v)]; ok {
-		return bm, true
+	bm, _, ok = c.blobMetaParseID(v)
+	return bm, ok
+}
+
+func (c *Corpus) blobMetaParseID(v []byte) (bm *corpusBlobMeta, id uint32, ok bool) {
+	if id, ok := c.brOfStr[string(v)]; ok {
+		return c.metaByID(id), id, true
 	}
+	br, ok := blob.ParseBytes(v)
+	if !ok {
+		return nil, 0, false
+	}
+	bm, id = c.metaForRef(br)
+	if id&extraMetaIDFlag == 0 {
+		c.brInterns++
+	}
+	if c.brOfStr == nil {
+		c.brOfStr = make(map[string]uint32)
+	}
+	c.brOfStr[string(v)] = id
+	return bm, id, true
+}
+
+// blobMetaParseUncached is like blobMetaParse without adding the text to the
+// string cache. Use it for references that are normally unique, such as each
+// claim's own blob reference, so the temporary cache does not retain every
+// scanned row's text.
+func (c *Corpus) blobMetaParseUncached(v []byte) (bm *corpusBlobMeta, ok bool) {
 	br, ok := blob.ParseBytes(v)
 	if !ok {
 		return nil, false
 	}
-	if c.brOfStr == nil {
-		c.brOfStr = make(map[string]*corpusBlobMeta)
-	}
 	if bm = c.blobs.get(br); bm != nil {
 		c.brInterns++
-	} else {
-		bm = &corpusBlobMeta{Ref: br}
+		return bm, true
 	}
-	c.brOfStr[string(v)] = bm
-	return bm, true
+	return &corpusBlobMeta{Ref: br}, true
 }
 
 // blobParseString shares blobParse's cache without copying strings on hits.
@@ -1218,22 +1246,50 @@ func (c *Corpus) blobParseString(s string) (br blob.Ref, ok bool) {
 }
 
 func (c *Corpus) blobMetaParseString(s string) (bm *corpusBlobMeta, ok bool) {
-	if bm, ok = c.brOfStr[s]; ok {
-		return bm, true
+	if id, ok := c.brOfStr[s]; ok {
+		return c.metaByID(id), true
 	}
 	br, ok := blob.Parse(s)
 	if !ok {
 		return nil, false
 	}
-	if c.brOfStr == nil {
-		c.brOfStr = make(map[string]*corpusBlobMeta)
-	}
-	if bm = c.blobs.get(br); bm != nil {
+	bm, id := c.metaForRef(br)
+	if id&extraMetaIDFlag == 0 {
 		c.brInterns++
-	} else {
-		bm = &corpusBlobMeta{Ref: br}
 	}
-	c.brOfStr[strings.Clone(s)] = bm
+	if c.brOfStr == nil {
+		c.brOfStr = make(map[string]uint32)
+	}
+	c.brOfStr[strings.Clone(s)] = id
+	return bm, true
+}
+
+// blobParseOwnedString is like blobParseString for a string whose backing
+// storage is already owned by the corpus and may be cached without cloning.
+func (c *Corpus) blobParseOwnedString(s string) (br blob.Ref, ok bool) {
+	bm, ok := c.blobMetaParseOwnedString(s)
+	if !ok {
+		return blob.Ref{}, false
+	}
+	return bm.Ref, true
+}
+
+func (c *Corpus) blobMetaParseOwnedString(s string) (bm *corpusBlobMeta, ok bool) {
+	if id, ok := c.brOfStr[s]; ok {
+		return c.metaByID(id), true
+	}
+	br, ok := blob.Parse(s)
+	if !ok {
+		return nil, false
+	}
+	bm, id := c.metaForRef(br)
+	if id&extraMetaIDFlag == 0 {
+		c.brInterns++
+	}
+	if c.brOfStr == nil {
+		c.brOfStr = make(map[string]uint32)
+	}
+	c.brOfStr[s] = id
 	return bm, true
 }
 
@@ -1645,7 +1701,7 @@ func (c *Corpus) PermanodeAttrValue(permaNode blob.Ref,
 		return values.first(attr)
 	}
 
-	return corpusClaimsAttrValue(&c.claimAttrs, c.liveClaims(pm.Claims), attr, at, signerRefs)
+	return corpusClaimsAttrValue(c, &c.claimAttrs, c.liveClaims(pm.Claims), attr, at, signerRefs)
 }
 
 // permanodeAttrsOrClaims returns the best available source
@@ -1723,7 +1779,7 @@ func (c *Corpus) AppendPermanodeAttrValues(dst []string,
 		if cl.attr != attrID || cl.date.after(at) {
 			continue
 		}
-		if len(signerRefs) > 0 && !signerRefs.blobMatches(cl.signer.ref()) {
+		if len(signerRefs) > 0 && !signerRefs.blobMatches(c.metaByID(cl.signerID).ref()) {
 			continue
 		}
 		switch cl.typ {
@@ -1777,7 +1833,7 @@ func (c *Corpus) AppendClaims(ctx context.Context, dst []camtypes.Claim, permaNo
 			continue
 		}
 
-		if len(signerRefs) > 0 && !signerRefs.blobMatches(cl.signer.ref()) {
+		if len(signerRefs) > 0 && !signerRefs.blobMatches(c.metaByID(cl.signerID).ref()) {
 			continue
 		}
 

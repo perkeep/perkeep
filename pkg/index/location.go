@@ -67,6 +67,7 @@ func (lh *LocationHelper) permanodeLocation(ctx context.Context,
 	if lh.corpus != nil {
 		pa.attrs, pa.attrsOK, pa.compactClaims = lh.corpus.permanodeAttrsOrClaims(pn, at, signerID)
 		pa.attrTable = &lh.corpus.claimAttrs
+		pa.corpus = lh.corpus
 	} else {
 		var claims []camtypes.Claim
 		claims, err = lh.index.AppendClaims(ctx, nil, pn, signerID, "")
@@ -139,6 +140,7 @@ type permAttr struct {
 	claims        claimsIntf
 	compactClaims []*corpusClaim
 	attrTable     *claimAttrTable
+	corpus        *Corpus
 
 	at           time.Time
 	signerFilter SignerRefSet
@@ -151,7 +153,7 @@ func (pa permAttr) get(attr string) string {
 	}
 
 	if pa.compactClaims != nil {
-		return corpusClaimsAttrValue(pa.attrTable, pa.compactClaims, attr, pa.at, pa.signerFilter)
+		return corpusClaimsAttrValue(pa.corpus, pa.attrTable, pa.compactClaims, attr, pa.at, pa.signerFilter)
 	}
 
 	if pa.claims != nil {

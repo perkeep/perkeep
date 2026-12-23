@@ -28,8 +28,8 @@ import (
 )
 
 func TestCorpusClaimSize(t *testing.T) {
-	if got := unsafe.Sizeof(corpusClaim{}); got != 64 {
-		t.Errorf("unsafe.Sizeof(corpusClaim{}) = %d; want 64", got)
+	if got := unsafe.Sizeof(corpusClaim{}); got != 56 {
+		t.Errorf("unsafe.Sizeof(corpusClaim{}) = %d; want 56", got)
 	}
 }
 

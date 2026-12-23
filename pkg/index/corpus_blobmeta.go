@@ -53,9 +53,9 @@ type camliTypeID uint32
 //   - Records in the arena are immutable after insertion; len(c.blobs) and the
 //     arena positions only grow except when sizeMetaMaps initializes the map
 //     before any records are published during a startup scan.
-//   - Out-of-band records created by blobMetaParse or claimExtraMetas for refs
-//     without a meta row have zero Size and camliType and are deliberately not
-//     inserted into corpusBlobMap or camBlobs.
+//   - Out-of-band records in extraMetaTable (from blobMetaParse or public
+//     claims) for refs without a meta row have zero Size and camliType and are
+//     deliberately not inserted into corpusBlobMap or camBlobs.
 type corpusBlobMeta struct {
 	Ref       blob.Ref
 	Size      uint32

@@ -1204,15 +1204,15 @@ func (c *Corpus) kvClaimCompact(k, v []byte) (cl corpusClaim, ok bool) {
 			return
 		}
 	}
-	signer, ok := c.blobMetaParse(valPart[3])
+	_, signerID, ok := c.blobMetaParseID(valPart[3])
 	if !ok {
 		return
 	}
-	permaNode, ok := c.blobMetaParse(keyPart[1])
+	_, permaNodeID, ok := c.blobMetaParseID(keyPart[1])
 	if !ok {
 		return
 	}
-	claimRef, ok := c.blobMetaParse(keyPart[4])
+	claimRef, ok := c.blobMetaParseUncached(keyPart[4])
 	if !ok {
 		return
 	}
@@ -1233,14 +1233,14 @@ func (c *Corpus) kvClaimCompact(k, v []byte) (cl corpusClaim, ok bool) {
 	attr := c.claimAttrs.idBytes(unescape(valPart[1]))
 	value := c.strB(unescape(valPart[2]))
 	return corpusClaim{
-		blobRef:    claimRef,
-		signer:     signer,
-		permanode:  permaNode,
-		date:       compactTimeFromTime(date),
-		typ:        typ,
-		attr:       attr,
-		value:      value,
-		multiIndex: uint16(childIndex),
+		blobRef:     claimRef,
+		signerID:    signerID,
+		permanodeID: permaNodeID,
+		date:        compactTimeFromTime(date),
+		typ:         typ,
+		attr:        attr,
+		value:       value,
+		multiIndex:  uint16(childIndex),
 	}, true
 }
 

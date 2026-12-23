@@ -163,6 +163,14 @@ func (m *corpusBlobMap) get(br blob.Ref) *corpusBlobMeta {
 	return m.arena.get(id)
 }
 
+func (m *corpusBlobMap) getID(br blob.Ref) (*corpusBlobMeta, uint32) {
+	id, ok := m.lookup(br)
+	if !ok {
+		return nil, 0
+	}
+	return m.arena.get(id), id
+}
+
 func (m *corpusBlobMap) meta(id uint32) *corpusBlobMeta {
 	return m.arena.get(id)
 }

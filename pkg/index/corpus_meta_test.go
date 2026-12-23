@@ -197,7 +197,7 @@ func loadCorpusSerially(t *testing.T, s sorted.KeyValue) *Corpus {
 		t.Fatal(err)
 	}
 	for _, pm := range c.permanodes {
-		if err := pm.restoreInvariants(c.keyId, &c.claimAttrs, c.IsDeleted); err != nil {
+		if err := pm.restoreInvariants(c, &c.claimAttrs, c.IsDeleted); err != nil {
 			t.Fatal(err)
 		}
 	}
