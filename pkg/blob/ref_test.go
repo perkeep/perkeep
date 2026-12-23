@@ -489,3 +489,41 @@ func TestNewHashOfType(t *testing.T) {
 		})
 	}
 }
+
+func TestAppendString(t *testing.T) {
+	for _, text := range []string{
+		"sha1-0beec7b5ea3f0fdbc95d0dd47f3c5bc275da8a33",
+		"sha224-d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f",
+		"sha256-b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c",
+		"foo-abc",
+		strings.Repeat("long", 100) + "-abcd",
+	} {
+		r, ok := Parse(text)
+		if !ok {
+			t.Fatalf("Parse(%q) failed", text)
+		}
+		got := r.AppendString([]byte("prefix:"))
+		if want := "prefix:" + r.String(); string(got) != want {
+			t.Errorf("AppendString(%q) = %q; want %q", text, got, want)
+		}
+	}
+	var invalid Ref
+	if got := invalid.AppendString([]byte("prefix:")); string(got) != "prefix:<invalid-blob.Ref>" {
+		t.Errorf("invalid AppendString = %q", got)
+	}
+}
+
+func TestAppendStringAllocs(t *testing.T) {
+	r := MustParse("sha256-b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c")
+	buf := make([]byte, 0, 128)
+	var got []byte
+	n := testing.AllocsPerRun(100, func() {
+		got = r.AppendString(buf[:0])
+	})
+	if n != 0 {
+		t.Errorf("AppendString allocs = %v; want 0", n)
+	}
+	if string(got) != r.String() {
+		t.Errorf("AppendString = %q; want %q", got, r.String())
+	}
+}

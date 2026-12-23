@@ -17,12 +17,14 @@ limitations under the License.
 package index
 
 import (
-	"bytes"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"perkeep.org/pkg/blob"
+	"perkeep.org/pkg/escape"
+	"perkeep.org/pkg/schema"
 )
 
 // requiredSchemaVersion is incremented every time
@@ -82,74 +84,84 @@ func (k *keyType) Val(args ...any) string {
 	return k.build(false, false, k.valParts, args...)
 }
 
-func (k *keyType) build(isPrefix, isKey bool, parts []part, args ...any) string {
-	var buf bytes.Buffer
-	if isKey {
-		buf.WriteString(k.name)
+// keyArgString returns arg as a string, accepting untyped and named string
+// types as well as fmt.Stringer values.
+func keyArgString(arg any) string {
+	switch s := arg.(type) {
+	case string:
+		return s
+	case schema.ClaimType:
+		return string(s)
+	case schema.CamliType:
+		return string(s)
 	}
+	rv := reflect.ValueOf(arg)
+	if rv.IsValid() && rv.Kind() == reflect.String {
+		return rv.String()
+	}
+	return arg.(fmt.Stringer).String()
+}
+
+func (k *keyType) build(isPrefix, isKey bool, parts []part, args ...any) string {
 	if !isPrefix && len(args) != len(parts) {
 		panic("wrong number of arguments")
 	}
 	if len(args) > len(parts) {
 		panic("too many arguments")
 	}
-	rvArgs := reflect.ValueOf(args)
+	var stackBuf [256]byte
+	buf := stackBuf[:0]
+	if isKey {
+		buf = append(buf, k.name...)
+	}
 	for i, arg := range args {
 		if isKey || i > 0 {
-			buf.WriteString("|")
-		}
-		asStr := func() string {
-			s, ok := arg.(string)
-			if ok {
-				return s
-			}
-			// See if it's something like a schema.ClaimType (a string).
-			rv := rvArgs.Index(i).Elem()
-			if rv.Kind() == reflect.String {
-				return rv.String()
-			}
-			// Otherwise assume it's a fmt.Stringer and blow up if not.
-			return arg.(fmt.Stringer).String()
+			buf = append(buf, '|')
 		}
 		switch parts[i].typ {
 		case typeIntStr:
-			switch arg.(type) {
-			case int, int64, uint64:
-				buf.WriteString(fmt.Sprintf("%d", arg))
+			switch v := arg.(type) {
+			case int:
+				buf = strconv.AppendInt(buf, int64(v), 10)
+			case int64:
+				buf = strconv.AppendInt(buf, v, 10)
+			case uint64:
+				buf = strconv.AppendUint(buf, v, 10)
 			default:
 				panic("bogus int type")
 			}
 		case typeStr:
-			buf.WriteString(urle(asStr()))
+			buf = escape.QueryEscapeAppend(buf, keyArgString(arg))
 		case typeRawStr:
-			buf.WriteString(asStr())
+			buf = append(buf, keyArgString(arg)...)
 		case typeReverseTime:
-			s := asStr()
+			s := keyArgString(arg)
 			const example = "2011-01-23T05:23:12"
 			if len(s) < len(example) || s[4] != '-' && s[10] != 'T' {
 				panic("doesn't look like a time: " + s)
 			}
-			buf.WriteString(reverseTimeString(s))
+			buf = append(buf, 'r', 't')
+			buf = appendReverseString(buf, s)
 		case typeBlobRef:
 			if br, ok := arg.(blob.Ref); ok {
 				if br.Valid() {
-					buf.WriteString(br.String())
+					buf = br.AppendString(buf)
 				}
 				break
 			}
 			fallthrough
 		default:
 			if s, ok := arg.(string); ok {
-				buf.WriteString(s)
+				buf = append(buf, s...)
 			} else {
-				buf.WriteString(arg.(fmt.Stringer).String())
+				buf = append(buf, arg.(fmt.Stringer).String()...)
 			}
 		}
 	}
 	if isPrefix {
-		buf.WriteString("|")
+		buf = append(buf, '|')
 	}
-	return buf.String()
+	return string(buf)
 }
 
 type part struct {
