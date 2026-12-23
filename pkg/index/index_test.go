@@ -123,6 +123,7 @@ var (
 		"claims_errors_test.go",
 		"corpus_bench_test.go",
 		"corpus_blobmeta_test.go",
+		"corpus_claim_test.go",
 		"corpus_camera_test.go",
 		"corpus_livephoto_test.go",
 		"corpus_meta_test.go",

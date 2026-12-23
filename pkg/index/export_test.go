@@ -64,10 +64,19 @@ func ExpKvClaim(k, v string, blobParse func(string) (blob.Ref, bool)) (c camtype
 }
 
 func (c *Corpus) SetClaims(pn blob.Ref, claims []*camtypes.Claim) {
-	pm := &PermanodeMeta{
-		Claims: claims,
+	pm := new(PermanodeMeta)
+	for _, cl := range claims {
+		cc, target := c.convertPublicClaim(cl)
+		pcl := c.allocClaim(cc)
+		if target != nil {
+			if c.claimTargets == nil {
+				c.claimTargets = make(map[*corpusClaim]*corpusBlobMeta)
+			}
+			c.claimTargets[pcl] = target
+		}
+		pm.Claims = append(pm.Claims, pcl)
 	}
-	pm.restoreInvariants(c.keyId)
+	pm.restoreInvariants(c.keyId, &c.claimAttrs)
 	c.permanodes[pn] = pm
 }
 

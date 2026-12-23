@@ -1,0 +1,367 @@
+/*
+Copyright 2026 The Perkeep Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package index
+
+import (
+	"strings"
+	"sync"
+	"time"
+
+	"perkeep.org/pkg/blob"
+	"perkeep.org/pkg/schema"
+	"perkeep.org/pkg/types/camtypes"
+)
+
+// claimTypeID is a compact interned identifier for a schema.ClaimType.
+// Zero means an empty claim type.
+type claimTypeID uint16
+
+const (
+	claimTypeSetAttribute claimTypeID = iota + 1
+	claimTypeAddAttribute
+	claimTypeDelAttribute
+	claimTypeShare
+	claimTypeDelete
+	claimTypeMulti
+)
+
+var knownClaimTypes = [...]schema.ClaimType{
+	schema.SetAttributeClaim,
+	schema.AddAttributeClaim,
+	schema.DelAttributeClaim,
+	schema.ShareClaim,
+	schema.DeleteClaim,
+	schema.MultiClaim,
+}
+
+var knownClaimTypeIDs = func() map[schema.ClaimType]claimTypeID {
+	m := make(map[schema.ClaimType]claimTypeID, len(knownClaimTypes))
+	for i, typ := range knownClaimTypes {
+		m[typ] = claimTypeID(i + 1)
+	}
+	return m
+}()
+
+// claimAttrTable interns claim attribute names for one corpus. Zero is the
+// empty attribute name.
+type claimAttrTable struct {
+	names []string
+	ids   map[string]uint32
+}
+
+func (t *claimAttrTable) id(s string) uint32 {
+	if s == "" {
+		return 0
+	}
+	if id, ok := t.ids[s]; ok {
+		return id
+	}
+	if len(t.names) == 0 {
+		t.names = []string{""}
+	}
+	id := uint32(len(t.names))
+	if t.ids == nil {
+		t.ids = make(map[string]uint32)
+	}
+	t.ids[s] = id
+	t.names = append(t.names, s)
+	return id
+}
+
+func (t *claimAttrTable) idBytes(b []byte) uint32 {
+	if len(b) == 0 {
+		return 0
+	}
+	if id, ok := t.ids[string(b)]; ok {
+		return id
+	}
+	return t.id(string(b))
+}
+
+func (t *claimAttrTable) lookup(s string) (uint32, bool) {
+	if s == "" {
+		return 0, true
+	}
+	id, ok := t.ids[s]
+	return id, ok
+}
+
+func (t *claimAttrTable) name(id uint32) string {
+	if int(id) >= len(t.names) {
+		return ""
+	}
+	return t.names[id]
+}
+
+var otherClaimTypes = struct {
+	sync.RWMutex
+	byName map[schema.ClaimType]claimTypeID
+	names  []schema.ClaimType
+}{
+	byName: make(map[schema.ClaimType]claimTypeID),
+}
+
+func claimTypeIDOf(typ string) claimTypeID {
+	if typ == "" {
+		return 0
+	}
+	if id, ok := knownClaimTypeIDs[schema.ClaimType(typ)]; ok {
+		return id
+	}
+	otherClaimTypes.RLock()
+	id, ok := otherClaimTypes.byName[schema.ClaimType(typ)]
+	otherClaimTypes.RUnlock()
+	if ok {
+		return id
+	}
+	otherClaimTypes.Lock()
+	defer otherClaimTypes.Unlock()
+	if id, ok := otherClaimTypes.byName[schema.ClaimType(typ)]; ok {
+		return id
+	}
+	name := schema.ClaimType(strings.Clone(typ))
+	id = claimTypeID(len(knownClaimTypes) + 1 + len(otherClaimTypes.names))
+	otherClaimTypes.byName[name] = id
+	otherClaimTypes.names = append(otherClaimTypes.names, name)
+	return id
+}
+
+func (id claimTypeID) value() string {
+	if id == 0 {
+		return ""
+	}
+	n := claimTypeID(len(knownClaimTypes))
+	if id <= n {
+		return string(knownClaimTypes[id-1])
+	}
+	otherClaimTypes.RLock()
+	defer otherClaimTypes.RUnlock()
+	i := id - n - 1
+	if i >= claimTypeID(len(otherClaimTypes.names)) {
+		return ""
+	}
+	return string(otherClaimTypes.names[i])
+}
+
+// compactTime stores a claim date in 16 bytes instead of time.Time's 24.
+// The offset is preserved so schema.RFC3339FromTime keeps the unknown-zone
+// behavior for claims with a -00:01 offset.
+type compactTime struct {
+	sec    int64
+	nsec   int32
+	offset int32
+}
+
+func compactTimeFromTime(t time.Time) compactTime {
+	if t.IsZero() {
+		return compactTime{sec: t.Unix(), nsec: -1}
+	}
+	_, offset := t.Zone()
+	return compactTime{
+		sec:    t.Unix(),
+		nsec:   int32(t.Nanosecond()),
+		offset: int32(offset),
+	}
+}
+
+func (t compactTime) time() time.Time {
+	if t.nsec < 0 {
+		return time.Time{}
+	}
+	if t.offset == 0 {
+		return time.Unix(t.sec, int64(t.nsec)).UTC()
+	}
+	return time.Unix(t.sec, int64(t.nsec)).In(time.FixedZone("", int(t.offset)))
+}
+
+func (t compactTime) after(at time.Time) bool {
+	sec, nsec := at.Unix(), int32(at.Nanosecond())
+	return t.sec > sec || t.sec == sec && t.nsec > nsec
+}
+
+// corpusClaim is the compact, long-lived representation of a camtypes.Claim.
+// Refs point to the corpus's shared corpusBlobMeta records, and the date and
+// claim type are compacted. A claim's Target is stored separately by Corpus,
+// since claim rows do not encode it.
+type corpusClaim struct {
+	value      string
+	date       compactTime
+	blobRef    *corpusBlobMeta
+	signer     *corpusBlobMeta
+	permanode  *corpusBlobMeta
+	attr       uint32
+	multiIndex uint16
+	typ        claimTypeID
+}
+
+func (bm *corpusBlobMeta) ref() blob.Ref {
+	if bm == nil {
+		return blob.Ref{}
+	}
+	return bm.Ref
+}
+
+func (c *Corpus) materializeClaim(cl *corpusClaim) camtypes.Claim {
+	out := camtypes.Claim{
+		BlobRef:    cl.blobRef.ref(),
+		MultiIndex: int(cl.multiIndex),
+		Signer:     cl.signer.ref(),
+		Permanode:  cl.permanode.ref(),
+		Date:       cl.date.time(),
+		Type:       cl.typ.value(),
+		Attr:       c.claimAttrs.name(cl.attr),
+		Value:      cl.value,
+	}
+	if c.claimTargets != nil {
+		if target, ok := c.claimTargets[cl]; ok {
+			out.Target = target.ref()
+		}
+	}
+	return out
+}
+
+func (c *Corpus) convertPublicClaim(cl *camtypes.Claim) (corpusClaim, *corpusBlobMeta) {
+	cc := corpusClaim{
+		value:      cl.Value,
+		date:       compactTimeFromTime(cl.Date),
+		blobRef:    c.claimBlobMeta(cl.BlobRef),
+		signer:     c.claimBlobMeta(cl.Signer),
+		permanode:  c.claimBlobMeta(cl.Permanode),
+		attr:       c.claimAttrs.id(cl.Attr),
+		multiIndex: uint16(cl.MultiIndex),
+		typ:        claimTypeIDOf(cl.Type),
+	}
+	var target *corpusBlobMeta
+	if cl.Target.Valid() {
+		target = c.claimBlobMeta(cl.Target)
+	}
+	return cc, target
+}
+
+func (c *Corpus) claimBlobMeta(br blob.Ref) *corpusBlobMeta {
+	if !br.Valid() {
+		return nil
+	}
+	if bm, ok := c.blobs[br]; ok {
+		return bm
+	}
+	if bm, ok := c.claimExtraMetas[br]; ok {
+		return bm
+	}
+	if c.claimExtraMetas == nil {
+		c.claimExtraMetas = make(map[blob.Ref]*corpusBlobMeta)
+	}
+	bm := &corpusBlobMeta{Ref: br}
+	c.claimExtraMetas[br] = bm
+	return bm
+}
+
+// claimArena allocates corpusClaim records in slabs so that individual claims
+// do not each become a heap object, while pointers to claims stay stable.
+type claimArena struct {
+	cur  []corpusClaim
+	next int
+}
+
+func (a *claimArena) alloc() *corpusClaim {
+	if len(a.cur) == cap(a.cur) {
+		n := a.next
+		if n == 0 {
+			n = 64
+		} else if n *= 2; n > 4096 {
+			n = 4096
+		}
+		a.next = n
+		a.cur = make([]corpusClaim, 0, n)
+	}
+	a.cur = append(a.cur, corpusClaim{})
+	return &a.cur[len(a.cur)-1]
+}
+
+func (c *Corpus) allocClaim(cl corpusClaim) *corpusClaim {
+	p := c.claimArena.alloc()
+	*p = cl
+	return p
+}
+
+// corpusClaimPtrsByDate sorts claims in replay order: date, enclosing blob
+// reference, then child position.
+type corpusClaimPtrsByDate []*corpusClaim
+
+func (cl corpusClaimPtrsByDate) Len() int { return len(cl) }
+func (cl corpusClaimPtrsByDate) Less(i, j int) bool {
+	a, b := cl[i], cl[j]
+	if a.date.sec != b.date.sec {
+		return a.date.sec < b.date.sec
+	}
+	if a.date.nsec != b.date.nsec {
+		return a.date.nsec < b.date.nsec
+	}
+	ar, br := a.blobRef.ref(), b.blobRef.ref()
+	if ar != br {
+		return ar.Less(br)
+	}
+	return a.multiIndex < b.multiIndex
+}
+func (cl corpusClaimPtrsByDate) Swap(i, j int) { cl[i], cl[j] = cl[j], cl[i] }
+
+// corpusClaimsAttrValue is claimsIntfAttrValue for compact corpus claims.
+func corpusClaimsAttrValue(attrs *claimAttrTable, claims []*corpusClaim, attr string, at time.Time, signerFilter SignerRefSet) string {
+	if claims == nil {
+		panic("nil claims argument in corpusClaimsAttrValue")
+	}
+	attrID, ok := attrs.lookup(attr)
+	if !ok {
+		return ""
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	var buf [8]string
+	v := buf[:][:0]
+	for _, cl := range claims {
+		if cl.attr != attrID || cl.date.after(at) {
+			continue
+		}
+		if len(signerFilter) > 0 && !signerFilter.blobMatches(cl.signer.ref()) {
+			continue
+		}
+		switch cl.typ {
+		case claimTypeDelAttribute:
+			if cl.value == "" {
+				v = v[:0]
+			} else {
+				i := 0
+				for _, w := range v {
+					if w != cl.value {
+						v[i] = w
+						i++
+					}
+				}
+				v = v[:i]
+			}
+		case claimTypeSetAttribute:
+			v = append(v[:0], cl.value)
+		case claimTypeAddAttribute:
+			v = append(v, cl.value)
+		}
+	}
+	if len(v) != 0 {
+		return v[0]
+	}
+	return ""
+}
