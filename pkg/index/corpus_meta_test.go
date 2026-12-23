@@ -211,8 +211,8 @@ func samePermanodeMetas(a, b map[blob.Ref]*PermanodeMeta, ca, cb *Corpus) bool {
 	}
 	for pn, am := range a {
 		bm, ok := b[pn]
-		if !ok || !reflect.DeepEqual(am.attr, bm.attr) || !reflect.DeepEqual(am.signer, bm.signer) ||
-			len(am.Claims) != len(bm.Claims) {
+		if !ok || !reflect.DeepEqual(am.attr, bm.attr) || am.signerID != bm.signerID ||
+			!reflect.DeepEqual(am.signers, bm.signers) || len(am.Claims) != len(bm.Claims) {
 			return false
 		}
 		for i := range am.Claims {
@@ -449,8 +449,9 @@ func TestScanFromStorageParallelMultiClaimDeletes(t *testing.T) {
 				}
 				// Check the eagerly reconstructed caches themselves, not a
 				// historical fallback that could hide incorrect worker replay.
-				if values := got.permanodes[pn].attr["title"]; !slices.Equal(values, []string{title}) {
-					t.Errorf("cached title for %v = %v; want %q", pn, values, title)
+				attrs := got.permanodes[pn].attr
+				if values := attrs.multi["title"]; len(values) != 0 || attrs.single["title"] != title {
+					t.Errorf("cached title for %v = %q/%v; want %q", pn, attrs.single["title"], values, title)
 				}
 			}
 		})

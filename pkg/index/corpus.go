@@ -195,32 +195,114 @@ type PermanodeMeta struct {
 
 	attr attrValues // attributes from all signers
 
-	// signer maps a signer's GPG ID (e.g. 2931A67C26F5ABDA) to the attrs for this
-	// signer.
-	signer map[string]attrValues
+	// signerID is the only signer's GPG ID when all claims have one signer.
+	// Its attributes are the same as attr. signers is populated only once a
+	// second signer appears, mapping GPG IDs to per-signer attributes.
+	signerID string
+	signers  map[string]attrValues
 }
 
-type attrValues map[string][]string
+type attrValues struct {
+	single map[string]string
+	multi  map[string][]string
+}
+
+func newAttrValues() attrValues {
+	return attrValues{
+		single: make(map[string]string),
+		multi:  make(map[string][]string),
+	}
+}
+
+func (m attrValues) clone() attrValues {
+	out := attrValues{
+		single: make(map[string]string, len(m.single)),
+		multi:  make(map[string][]string, len(m.multi)),
+	}
+	for a, v := range m.single {
+		out.single[a] = v
+	}
+	for a, vals := range m.multi {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		out.multi[a] = cp
+	}
+	return out
+}
+
+func (m attrValues) first(attr string) string {
+	if v, ok := m.single[attr]; ok {
+		return v
+	}
+	if vals := m.multi[attr]; len(vals) != 0 {
+		return vals[0]
+	}
+	return ""
+}
+
+func (m attrValues) appendValues(dst []string, attr string) []string {
+	if v, ok := m.single[attr]; ok {
+		return append(dst, v)
+	}
+	return append(dst, m.multi[attr]...)
+}
+
+func (m attrValues) has(attr, val string) bool {
+	if v, ok := m.single[attr]; ok {
+		return v == val
+	}
+	return slices.Contains(m.multi[attr], val)
+}
 
 // cacheAttrClaim applies attribute changes from cl.
 func (m attrValues) cacheAttrClaim(typ claimTypeID, attr, value string) {
 	switch typ {
 	case claimTypeSetAttribute:
-		m[attr] = []string{value}
+		m.single[attr] = value
+		if m.multi != nil {
+			delete(m.multi, attr)
+		}
 	case claimTypeAddAttribute:
-		m[attr] = append(m[attr], value)
+		if vals, ok := m.multi[attr]; ok {
+			m.multi[attr] = append(vals, value)
+			return
+		}
+		if old, ok := m.single[attr]; ok {
+			m.multi[attr] = []string{old, value}
+			delete(m.single, attr)
+			return
+		}
+		m.single[attr] = value
 	case claimTypeDelAttribute:
 		if value == "" {
-			delete(m, attr)
-		} else {
-			a, i := m[attr], 0
-			for _, v := range a {
+			delete(m.single, attr)
+			if m.multi != nil {
+				delete(m.multi, attr)
+			}
+			return
+		}
+		if vals, ok := m.multi[attr]; ok {
+			i := 0
+			for _, v := range vals {
 				if v != value {
-					a[i] = v
+					vals[i] = v
 					i++
 				}
 			}
-			m[attr] = a[:i]
+			vals = vals[:i]
+			switch len(vals) {
+			case 0:
+				delete(m.multi, attr)
+			case 1:
+				delete(m.multi, attr)
+				m.single[attr] = vals[0]
+			default:
+				m.multi[attr] = vals
+			}
+			return
+		}
+		if old, ok := m.single[attr]; ok && old == value {
+			delete(m.single, attr)
 		}
 	}
 }
@@ -234,8 +316,9 @@ func (pm *PermanodeMeta) restoreInvariants(signers signerFromBlobrefMap, attrs *
 
 // replayAttrs rebuilds attribute caches from an already sorted history.
 func (pm *PermanodeMeta) replayAttrs(signers signerFromBlobrefMap, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
-	pm.attr = make(attrValues)
-	pm.signer = make(map[string]attrValues)
+	pm.attr = newAttrValues()
+	pm.signerID = ""
+	pm.signers = nil
 	for _, cl := range pm.Claims {
 		if len(deleted) != 0 && deleted[0](cl.blobRef.ref()) {
 			continue
@@ -251,7 +334,7 @@ func (pm *PermanodeMeta) replayAttrs(signers signerFromBlobrefMap, attrs *claimA
 // that the all but the last element in Claims are sorted by date
 // and the last element is the only one not yet included in Attrs.
 func (pm *PermanodeMeta) fixupLastClaim(signers signerFromBlobrefMap, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
-	if pm.attr != nil {
+	if pm.attr.single != nil {
 		n := len(pm.Claims)
 		if n < 2 || corpusClaimPtrsByDate(pm.Claims).Less(n-2, n-1) {
 			// already sorted, update Attrs from new Claim
@@ -275,48 +358,36 @@ func (pm *PermanodeMeta) appendAttrClaim(cl *corpusClaim, signers signerFromBlob
 		return fmt.Errorf("claim %v has unknown signer %q", cl.blobRef.ref(), signerRef)
 	}
 	attr := attrs.name(cl.attr)
-	sc, ok := pm.signer[signer]
-	if !ok {
-		// Optimize for the case where cl.Signer of all claims are the same.
-		// Instead of having two identical attrValues copies in
-		// pm.attr and pm.signer[cl.Signer],
-		// use a single attrValues
-		// until there is at least a second signer.
-		switch len(pm.signer) {
-		case 0:
-			// Set up signer cache to reference
-			// the existing attrValues.
+	if pm.signers == nil {
+		if pm.signerID == "" {
+			pm.signerID = signer
 			pm.attr.cacheAttrClaim(cl.typ, attr, cl.value)
-			pm.signer[signer] = pm.attr
 			return nil
-
-		case 1:
-			// pm.signer has exactly one other signer,
-			// and its attrValues entry references pm.attr.
-			// Make a copy of pm.attr
-			// for this other signer now.
-			m := make(attrValues)
-			for a, v := range pm.attr {
-				xv := make([]string, len(v))
-				copy(xv, v)
-				m[a] = xv
-			}
-
-			for sig := range pm.signer {
-				pm.signer[sig] = m
-				break
-			}
 		}
-		sc = make(attrValues)
-		pm.signer[signer] = sc
+		if pm.signerID == signer {
+			// The single signer shares pm.attr.
+			pm.attr.cacheAttrClaim(cl.typ, attr, cl.value)
+			return nil
+		}
+		// A second signer appeared. Split the previous signer's copy off
+		// before applying this claim to pm.attr.
+		prev := pm.attr.clone()
+		pm.signers = map[string]attrValues{
+			pm.signerID: prev,
+			signer:      newAttrValues(),
+		}
+		pm.signerID = ""
+		pm.attr.cacheAttrClaim(cl.typ, attr, cl.value)
+		pm.signers[signer].cacheAttrClaim(cl.typ, attr, cl.value)
+		return nil
 	}
-
+	sc, ok := pm.signers[signer]
+	if !ok {
+		sc = newAttrValues()
+		pm.signers[signer] = sc
+	}
 	pm.attr.cacheAttrClaim(cl.typ, attr, cl.value)
-
-	// Cache claim in sc only if sc != pm.attr.
-	if len(pm.signer) > 1 {
-		sc.cacheAttrClaim(cl.typ, attr, cl.value)
-	}
+	sc.cacheAttrClaim(cl.typ, attr, cl.value)
 	return nil
 }
 
@@ -333,15 +404,22 @@ func (pm *PermanodeMeta) appendAttrClaim(cl *corpusClaim, signers signerFromBlob
 func (pm *PermanodeMeta) valuesAtSigner(at time.Time,
 	signerFilter string) (v attrValues, ok bool) {
 
-	if pm.attr == nil {
-		return nil, false
+	if pm.attr.single == nil {
+		return attrValues{}, false
 	}
 
 	var m attrValues
 	if signerFilter != "" {
-		m = pm.signer[signerFilter]
-		if m == nil {
-			return nil, true
+		if pm.signers == nil {
+			if pm.signerID != signerFilter {
+				return attrValues{}, true
+			}
+			m = pm.attr
+		} else {
+			m = pm.signers[signerFilter]
+			if m.single == nil {
+				return attrValues{}, true
+			}
 		}
 	} else {
 		m = pm.attr
@@ -352,7 +430,7 @@ func (pm *PermanodeMeta) valuesAtSigner(at time.Time,
 	if n := len(pm.Claims); n == 0 || !pm.Claims[n-1].date.after(at) {
 		return m, true
 	}
-	return nil, false
+	return attrValues{}, false
 }
 
 func newCorpus() *Corpus {
@@ -1539,11 +1617,7 @@ func (c *Corpus) PermanodeAttrValue(permaNode blob.Ref,
 	}
 
 	if values, ok := pm.valuesAtSigner(at, signerFilter); ok {
-		v := values[attr]
-		if len(v) == 0 {
-			return ""
-		}
-		return v[0]
+		return values.first(attr)
 	}
 
 	return corpusClaimsAttrValue(&c.claimAttrs, c.liveClaims(pm.Claims), attr, at, signerRefs)
@@ -1570,18 +1644,18 @@ func (c *Corpus) PermanodeAttrValue(permaNode blob.Ref,
 //
 // The returned values must not be changed by the caller.
 func (c *Corpus) permanodeAttrsOrClaims(permaNode blob.Ref,
-	at time.Time, signerID string) (m map[string][]string, claims []*corpusClaim) {
+	at time.Time, signerID string) (m attrValues, attrsOK bool, claims []*corpusClaim) {
 
 	pm, ok := c.permanodes[permaNode]
 	if !ok {
-		return nil, nil
+		return attrValues{}, false, nil
 	}
 
-	m, ok = pm.valuesAtSigner(at, signerID)
-	if ok {
-		return m, nil
+	m, attrsOK = pm.valuesAtSigner(at, signerID)
+	if attrsOK {
+		return m, true, nil
 	}
-	return nil, c.liveClaims(pm.Claims)
+	return attrValues{}, false, c.liveClaims(pm.Claims)
 }
 
 // AppendPermanodeAttrValues appends to dst all the values for the attribute
@@ -1608,7 +1682,7 @@ func (c *Corpus) AppendPermanodeAttrValues(dst []string,
 		}
 	}
 	if values, ok := pm.valuesAtSigner(at, signerFilter); ok {
-		return append(dst, values[attr]...)
+		return values.appendValues(dst, attr)
 	}
 	attrID, hasAttr := c.claimAttrs.lookup(attr)
 	if !hasAttr {
@@ -1899,7 +1973,7 @@ func (c *Corpus) PermanodeHasAttrValue(pn blob.Ref, at time.Time, attr, val stri
 		return false
 	}
 	if values, ok := pm.valuesAtSigner(at, ""); ok {
-		return slices.Contains(values[attr], val)
+		return values.has(attr, val)
 	}
 	attrID, hasAttr := c.claimAttrs.lookup(attr)
 	if !hasAttr {
