@@ -74,12 +74,11 @@ type Corpus struct {
 	claimTargets    map[*corpusClaim]*corpusBlobMeta
 	claimExtraMetas map[blob.Ref]*corpusBlobMeta
 
-	blobs        map[blob.Ref]*corpusBlobMeta
+	blobs        corpusBlobMap
 	sumBlobBytes int64
 
-	// camBlobs maps from camliType ("file") to the metas of that type.
-	// The values are the same ones in blobs.
-	camBlobs map[schema.CamliType][]*corpusBlobMeta
+	// camBlobs maps from camliType ("file") to blob metadata IDs in blobs.
+	camBlobs map[schema.CamliType][]uint32
 
 	// TODO: add GoLLRB to vendor; keep sorted BlobMeta
 	keyId signerFromBlobrefMap
@@ -358,8 +357,7 @@ func (pm *PermanodeMeta) valuesAtSigner(at time.Time,
 
 func newCorpus() *Corpus {
 	c := &Corpus{
-		blobs:                   make(map[blob.Ref]*corpusBlobMeta),
-		camBlobs:                make(map[schema.CamliType][]*corpusBlobMeta),
+		camBlobs:                make(map[schema.CamliType][]uint32),
 		files:                   make(map[blob.Ref]camtypes.FileInfo),
 		permanodes:              make(map[blob.Ref]*PermanodeMeta),
 		imageInfo:               make(map[blob.Ref]camtypes.ImageInfo),
@@ -537,7 +535,7 @@ func (c *Corpus) scanFromStorage(s sorted.KeyValue) error {
 		}
 		c.logf("stats: %.3f MiB mem: %d blobs (%.3f GiB) (%d schema (%d permanode, %d file (%d image), ...)",
 			float64(memUsed)/(1<<20),
-			len(c.blobs),
+			c.blobs.len(),
 			float64(c.sumBlobBytes)/(1<<30),
 			c.numSchemaBlobs(),
 			len(c.permanodes),
@@ -634,7 +632,7 @@ func (c *Corpus) addKeyID(mm *mutationMap) error {
 }
 
 func (c *Corpus) addBlob(ctx context.Context, br blob.Ref, mm *mutationMap) error {
-	_, dup := c.blobs[br]
+	_, dup := c.blobs.lookup(br)
 	if dup {
 		// A delete waiting for its target has already contributed metadata,
 		// but no deletion. Its dependency retry must still apply that deletion.
@@ -764,11 +762,11 @@ func (c *Corpus) mergeMetaRow(k, v []byte) error {
 }
 
 func (c *Corpus) mergeBlobMeta(bm camtypes.BlobMeta) error {
-	if _, dup := c.blobs[bm.Ref]; dup {
+	meta := corpusBlobMetaFrom(bm)
+	id, dup := c.blobs.add(meta)
+	if dup {
 		panic("dup blob seen")
 	}
-	meta := newCorpusBlobMeta(bm)
-	c.blobs[bm.Ref] = meta
 	if !c.building {
 		// Live mutations may introduce metadata after a reference was cached.
 		// Discard the decoding cache so future parses use the metadata's Ref.
@@ -776,8 +774,8 @@ func (c *Corpus) mergeBlobMeta(bm camtypes.BlobMeta) error {
 		c.brOfStr = nil
 	}
 	c.sumBlobBytes += int64(bm.Size)
-	if camliType := meta.camliTypeValue(); camliType != "" {
-		c.camBlobs[camliType] = append(c.camBlobs[camliType], meta)
+	if camliType := meta.camliType.value(); camliType != "" {
+		c.camBlobs[camliType] = append(c.camBlobs[camliType], id)
 	}
 	return nil
 }
@@ -1096,7 +1094,7 @@ func (c *Corpus) blobMetaParse(v []byte) (bm *corpusBlobMeta, ok bool) {
 	if c.brOfStr == nil {
 		c.brOfStr = make(map[string]*corpusBlobMeta)
 	}
-	if bm, ok = c.blobs[br]; ok {
+	if bm = c.blobs.get(br); bm != nil {
 		c.brInterns++
 	} else {
 		bm = &corpusBlobMeta{Ref: br}
@@ -1127,7 +1125,7 @@ func (c *Corpus) blobMetaParseString(s string) (bm *corpusBlobMeta, ok bool) {
 	if c.brOfStr == nil {
 		c.brOfStr = make(map[string]*corpusBlobMeta)
 	}
-	if bm, ok = c.blobs[br]; ok {
+	if bm = c.blobs.get(br); bm != nil {
 		c.brInterns++
 	} else {
 		bm = &corpusBlobMeta{Ref: br}
@@ -1169,7 +1167,7 @@ func (c *Corpus) strB(b []byte) string {
 
 // br returns br, interned.
 func (c *Corpus) br(br blob.Ref) blob.Ref {
-	if bm, ok := c.blobs[br]; ok {
+	if bm := c.blobs.get(br); bm != nil {
 		c.brInterns++
 		return bm.Ref
 	}
@@ -1186,16 +1184,16 @@ func (c *Corpus) br(br blob.Ref) blob.Ref {
 // If fn returns false, iteration ends.
 func (c *Corpus) EnumerateCamliBlobs(camType schema.CamliType, fn func(camtypes.BlobMeta) bool) {
 	if camType != "" {
-		for _, bm := range c.camBlobs[camType] {
-			if !fn(bm.blobMeta()) {
+		for _, id := range c.camBlobs[camType] {
+			if !fn(c.blobs.meta(id).blobMeta()) {
 				return
 			}
 		}
 		return
 	}
-	for _, m := range c.camBlobs {
-		for _, bm := range m {
-			if !fn(bm.blobMeta()) {
+	for _, ids := range c.camBlobs {
+		for _, id := range ids {
+			if !fn(c.blobs.meta(id).blobMeta()) {
 				return
 			}
 		}
@@ -1206,11 +1204,9 @@ func (c *Corpus) EnumerateCamliBlobs(camType schema.CamliType, fn func(camtypes.
 // order.
 // If fn returns false, iteration ends.
 func (c *Corpus) EnumerateBlobMeta(fn func(camtypes.BlobMeta) bool) {
-	for _, bm := range c.blobs {
-		if !fn(bm.blobMeta()) {
-			return
-		}
-	}
+	c.blobs.forEach(func(bm *corpusBlobMeta) bool {
+		return fn(bm.blobMeta())
+	})
 }
 
 // pnAndTime is a value type wrapping a permanode blobref and its modtime.
@@ -1302,7 +1298,7 @@ func (lsp *lazySortedPermanodes) sorted(reverse bool) []pnAndTime {
 
 func (c *Corpus) enumeratePermanodes(fn func(camtypes.BlobMeta) bool, pns []pnAndTime) {
 	for _, cand := range pns {
-		bm := c.blobs[cand.pn]
+		bm := c.blobs.get(cand.pn)
 		if bm == nil {
 			continue
 		}
@@ -1362,7 +1358,7 @@ func (c *Corpus) enumeratePermanodesIn(fn func(camtypes.BlobMeta) bool, pns []bl
 
 // EnumerateSingleBlob calls fn with br's BlobMeta if br exists in the corpus.
 func (c *Corpus) EnumerateSingleBlob(fn func(camtypes.BlobMeta) bool, br blob.Ref) {
-	if bm := c.blobs[br]; bm != nil {
+	if bm := c.blobs.get(br); bm != nil {
 		fn(bm.blobMeta())
 	}
 }
@@ -1374,7 +1370,7 @@ func (c *Corpus) EnumeratePermanodesByNodeTypes(fn func(camtypes.BlobMeta) bool,
 	for _, t := range camliNodeTypes {
 		set := c.permanodesSetByNodeType[t]
 		for br := range set {
-			if bm := c.blobs[br]; bm != nil {
+			if bm := c.blobs.get(br); bm != nil {
 				if !fn(bm.blobMeta()) {
 					return
 				}
@@ -1384,8 +1380,8 @@ func (c *Corpus) EnumeratePermanodesByNodeTypes(fn func(camtypes.BlobMeta) bool,
 }
 
 func (c *Corpus) GetBlobMeta(ctx context.Context, br blob.Ref) (camtypes.BlobMeta, error) {
-	bm, ok := c.blobs[br]
-	if !ok {
+	bm := c.blobs.get(br)
+	if bm == nil {
 		return camtypes.BlobMeta{}, os.ErrNotExist
 	}
 	return bm.blobMeta(), nil

@@ -81,8 +81,11 @@ func TestCorpusBlobMetaAPIs(t *testing.T) {
 		if err := c.mergeBlobMeta(bm); err != nil {
 			t.Fatal(err)
 		}
-		if typ != "" && !slices.Contains(c.camBlobs[typ], c.blobs[bm.Ref]) {
-			t.Fatal("blobs and camBlobs did not share the compact record")
+		if typ != "" {
+			id, ok := c.blobs.lookup(bm.Ref)
+			if !ok || !slices.Contains(c.camBlobs[typ], id) {
+				t.Fatal("blobs and camBlobs did not share the compact record")
+			}
 		}
 		got, err := c.GetBlobMeta(context.Background(), bm.Ref)
 		if err != nil || got != bm {

@@ -20,7 +20,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -111,10 +110,10 @@ func TestScanMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(got.blobs) != 3000 {
-		t.Errorf("loaded %d blobs; want 3000", len(got.blobs))
+	if got.blobs.len() != 3000 {
+		t.Errorf("loaded %d blobs; want 3000", got.blobs.len())
 	}
-	if !maps.EqualFunc(got.blobs, want.blobs, func(a, b *corpusBlobMeta) bool { return *a == *b }) {
+	if !sameBlobMaps(&got.blobs, &want.blobs) {
 		t.Error("blobs differ from merging each row")
 	}
 	if got.sumBlobBytes != want.sumBlobBytes {
@@ -124,24 +123,41 @@ func TestScanMeta(t *testing.T) {
 		t.Errorf("camBlobs has %d types; want %d", len(got.camBlobs), len(want.camBlobs))
 	}
 	for typ, wm := range want.camBlobs {
-		if !sameBlobMetas(got.camBlobs[typ], wm) {
+		if !sameCamBlobMetas(got, got.camBlobs[typ], want, wm) {
 			t.Errorf("camBlobs[%q] differs from merging each row", typ)
 		}
 	}
 }
 
-// sameBlobMetas reports whether a and b contain the same records, in any order.
-func sameBlobMetas(a, b []*corpusBlobMeta) bool {
+func sameBlobMaps(a, b *corpusBlobMap) bool {
+	if a.len() != b.len() {
+		return false
+	}
+	ok := true
+	a.forEach(func(am *corpusBlobMeta) bool {
+		bm := b.get(am.Ref)
+		if bm == nil || *am != *bm {
+			ok = false
+			return false
+		}
+		return true
+	})
+	return ok
+}
+
+func sameCamBlobMetas(ca *Corpus, a []uint32, cb *Corpus, b []uint32) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	byRef := make(map[blob.Ref]*corpusBlobMeta, len(a))
-	for _, m := range a {
-		byRef[m.Ref] = m
+	byRef := make(map[blob.Ref]corpusBlobMeta, len(a))
+	for _, id := range a {
+		m := ca.blobs.meta(id)
+		byRef[m.Ref] = *m
 	}
-	for _, m := range b {
+	for _, id := range b {
+		m := cb.blobs.meta(id)
 		got, ok := byRef[m.Ref]
-		if !ok || *got != *m {
+		if !ok || got != *m {
 			return false
 		}
 	}

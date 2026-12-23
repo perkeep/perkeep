@@ -117,12 +117,17 @@ func (id camliTypeID) value() schema.CamliType {
 	return otherCamliTypes.names[i]
 }
 
-func newCorpusBlobMeta(bm camtypes.BlobMeta) *corpusBlobMeta {
-	return &corpusBlobMeta{
+func corpusBlobMetaFrom(bm camtypes.BlobMeta) corpusBlobMeta {
+	return corpusBlobMeta{
 		Ref:       bm.Ref,
 		Size:      bm.Size,
 		camliType: camliTypeIDOf(bm.CamliType),
 	}
+}
+
+func newCorpusBlobMeta(bm camtypes.BlobMeta) *corpusBlobMeta {
+	meta := corpusBlobMetaFrom(bm)
+	return &meta
 }
 
 // blobMeta expands the record at the corpus API boundary, preserving callers'

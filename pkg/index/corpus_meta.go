@@ -91,7 +91,7 @@ func scanRanges(prefix string) []keyRange {
 
 // metaShard is the parsed contents of one meta scan range.
 type metaShard struct {
-	metas []*corpusBlobMeta
+	metas []corpusBlobMeta
 	bytes int64 // total size of metas' blobs
 }
 
@@ -103,7 +103,7 @@ func scanMetaRange(s sorted.KeyValue, r keyRange) (sh metaShard, err error) {
 		if !ok {
 			return sh, fmt.Errorf("bogus meta row: %q -> %q", it.KeyBytes(), it.ValueBytes())
 		}
-		sh.metas = append(sh.metas, newCorpusBlobMeta(bm))
+		sh.metas = append(sh.metas, corpusBlobMetaFrom(bm))
 		sh.bytes += int64(bm.Size)
 	}
 	return sh, nil
@@ -121,7 +121,7 @@ const metaSizingShards = 32
 // It waits for a sample of ranges first, to estimate how big to make
 // the maps, so they don't have to grow repeatedly.
 func (c *Corpus) scanMeta(s sorted.KeyValue) error {
-	if len(c.blobs) != 0 || len(c.camBlobs) != 0 {
+	if c.blobs.len() != 0 || len(c.camBlobs) != 0 {
 		panic("scanMeta called with blobs already loaded")
 	}
 	t0 := time.Now()
@@ -180,7 +180,7 @@ func (c *Corpus) scanMeta(s sorted.KeyValue) error {
 		return err
 	}
 	if logCorpusStats {
-		c.logf("loaded prefix %q: %d rows, %v (%d goroutines)", "meta", len(c.blobs), time.Since(t0), workers)
+		c.logf("loaded prefix %q: %d rows, %v (%d goroutines)", "meta", c.blobs.len(), time.Since(t0), workers)
 	}
 	return nil
 }
@@ -192,8 +192,8 @@ func (c *Corpus) sizeMetaMaps(sample []metaShard, n, total int) {
 	types := map[schema.CamliType]int{}
 	for _, sh := range sample {
 		rows += len(sh.metas)
-		for _, m := range sh.metas {
-			if t := m.camliTypeValue(); t != "" {
+		for i := range sh.metas {
+			if t := sh.metas[i].camliType.value(); t != "" {
 				types[t]++
 			}
 		}
@@ -203,23 +203,23 @@ func (c *Corpus) sizeMetaMaps(sample []metaShard, n, total int) {
 		e := sampled * total / n
 		return e + e/16
 	}
-	c.blobs = make(map[blob.Ref]*corpusBlobMeta, estimate(rows))
+	c.blobs.init(estimate(rows))
 	for t, sampled := range types {
-		c.camBlobs[t] = make([]*corpusBlobMeta, 0, estimate(sampled))
+		c.camBlobs[t] = make([]uint32, 0, estimate(sampled))
 	}
 }
 
 // mergeMetaShard adds sh to c.blobs and c.camBlobs, like mergeBlobMeta
 // does for each row when the corpus isn't being built.
 func (c *Corpus) mergeMetaShard(sh metaShard) {
-	for _, m := range sh.metas {
-		n := len(c.blobs)
-		c.blobs[m.Ref] = m
-		if len(c.blobs) == n {
+	for i := range sh.metas {
+		m := &sh.metas[i]
+		id, dup := c.blobs.add(*m)
+		if dup {
 			panic("dup blob seen")
 		}
-		if t := m.camliTypeValue(); t != "" {
-			c.camBlobs[t] = append(c.camBlobs[t], m)
+		if t := m.camliType.value(); t != "" {
+			c.camBlobs[t] = append(c.camBlobs[t], id)
 		}
 	}
 	c.sumBlobBytes += sh.bytes

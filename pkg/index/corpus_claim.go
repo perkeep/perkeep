@@ -256,7 +256,7 @@ func (c *Corpus) claimBlobMeta(br blob.Ref) *corpusBlobMeta {
 	if !br.Valid() {
 		return nil
 	}
-	if bm, ok := c.blobs[br]; ok {
+	if bm := c.blobs.get(br); bm != nil {
 		return bm
 	}
 	if bm, ok := c.claimExtraMetas[br]; ok {
