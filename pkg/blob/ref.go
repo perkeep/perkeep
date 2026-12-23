@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
@@ -72,15 +73,23 @@ type digestType interface {
 	hasPrefix(string) bool
 }
 
+// AppendTo appends the String form of r to b and returns the extended
+// buffer. It does not allocate if b has enough capacity.
+func (r Ref) AppendTo(b []byte) []byte {
+	if r.digest == nil {
+		return append(b, "<invalid-blob.Ref>"...)
+	}
+	b = append(b, r.digest.digestName()...)
+	b = append(b, '-')
+	return appendDigestHex(b, r.digest)
+}
+
 func (r Ref) String() string {
 	if r.digest == nil {
 		return "<invalid-blob.Ref>"
 	}
-	dname := r.digest.digestName()
-	bs := r.digest.bytes()
-	buf := getBuf(len(dname) + 1 + len(bs)*2)[:0]
-	defer putBuf(buf)
-	return string(r.appendString(buf))
+	var buf [128]byte
+	return string(r.AppendTo(buf[:0]))
 }
 
 // StringMinusOne returns the first string that's before String.
@@ -88,13 +97,10 @@ func (r Ref) StringMinusOne() string {
 	if r.digest == nil {
 		return "<invalid-blob.Ref>"
 	}
-	dname := r.digest.digestName()
-	bs := r.digest.bytes()
-	buf := getBuf(len(dname) + 1 + len(bs)*2)[:0]
-	defer putBuf(buf)
-	buf = r.appendString(buf)
-	buf[len(buf)-1]-- // no need to deal with carrying underflow (no 0 bytes ever)
-	return string(buf)
+	var buf [128]byte
+	b := r.AppendTo(buf[:0])
+	b[len(b)-1]-- // no need to deal with carrying underflow (no 0 bytes ever)
+	return string(b)
 }
 
 // EqualString reports whether r.String() is equal to s.
@@ -107,18 +113,25 @@ func (r Ref) EqualString(s string) bool { return r.digest.equalString(s) }
 // It does not allocate.
 func (r Ref) HasPrefix(s string) bool { return r.digest.hasPrefix(s) }
 
-func (r Ref) appendString(buf []byte) []byte {
-	dname := r.digest.digestName()
-	bs := r.digest.bytes()
-	buf = append(buf, dname...)
-	buf = append(buf, '-')
-	for _, b := range bs {
-		buf = append(buf, hexDigit[b>>4], hexDigit[b&0xf])
+// appendDigestHex appends the lowercase hex digest of d to buf.
+// The known digest types are switched on to avoid the copy made by bytes.
+func appendDigestHex(buf []byte, d digestType) []byte {
+	switch d := d.(type) {
+	case sha1Digest:
+		return hex.AppendEncode(buf, d[:])
+	case sha224Digest:
+		return hex.AppendEncode(buf, d[:])
+	case sha256Digest:
+		return hex.AppendEncode(buf, d[:])
+	case otherDigest:
+		buf = hex.AppendEncode(buf, d.sum[:d.sumLen])
+		if d.odd {
+			buf = buf[:len(buf)-1]
+		}
+		return buf
+	default:
+		return hex.AppendEncode(buf, d.bytes())
 	}
-	if o, ok := r.digest.(otherDigest); ok && o.odd {
-		buf = buf[:len(buf)-1]
-	}
-	return buf
 }
 
 // HashName returns the lowercase hash function name of the reference.
@@ -136,16 +149,8 @@ func (r Ref) Digest() string {
 	if r.digest == nil {
 		panic("Digest called on invalid Ref")
 	}
-	bs := r.digest.bytes()
-	buf := getBuf(len(bs) * 2)[:0]
-	defer putBuf(buf)
-	for _, b := range bs {
-		buf = append(buf, hexDigit[b>>4], hexDigit[b&0xf])
-	}
-	if o, ok := r.digest.(otherDigest); ok && o.odd {
-		buf = buf[:len(buf)-1]
-	}
-	return string(buf)
+	var buf [maxOtherDigestLen * 2]byte
+	return string(appendDigestHex(buf[:0], r.digest))
 }
 
 func (r Ref) DigestPrefix(digits int) string {
@@ -803,28 +808,6 @@ type digestMeta struct {
 	size    int // bytes of digest
 }
 
-var bufPool = make(chan []byte, 20)
-
-func getBuf(size int) []byte {
-	for {
-		select {
-		case b := <-bufPool:
-			if cap(b) >= size {
-				return b[:size]
-			}
-		default:
-			return make([]byte, size)
-		}
-	}
-}
-
-func putBuf(b []byte) {
-	select {
-	case bufPool <- b:
-	default:
-	}
-}
-
 // NewHash returns a new hash.Hash of the currently recommended hash type.
 // Currently this is SHA-224, but is subject to change over time.
 func NewHash() hash.Hash {
@@ -882,7 +865,7 @@ func (r Ref) MarshalJSON() ([]byte, error) {
 	bs := r.digest.bytes()
 	buf := make([]byte, 0, 3+len(dname)+len(bs)*2)
 	buf = append(buf, '"')
-	buf = r.appendString(buf)
+	buf = r.AppendTo(buf)
 	buf = append(buf, '"')
 	return buf, nil
 }

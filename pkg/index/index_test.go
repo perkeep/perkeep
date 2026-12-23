@@ -133,6 +133,7 @@ var (
 		"exif_test.go",
 		"export_test.go",
 		"index_test.go",
+		"keys_internal_test.go",
 		"keys_test.go",
 		"known_contents_test.go",
 		"lock_test.go",
