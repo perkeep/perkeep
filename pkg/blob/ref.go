@@ -174,24 +174,37 @@ func (r Ref) Hash64() uint64 {
 	}
 	name := string(r.digest.digestName())
 	var buf [64]byte
-	n := copy(buf[:], name)
 	switch d := r.digest.(type) {
 	case sha1Digest:
+		n := copy(buf[:], name)
 		n += copy(buf[n:], d[:])
+		return maphash.Bytes(refHashSeed, buf[:n])
 	case sha224Digest:
+		n := copy(buf[:], name)
 		n += copy(buf[n:], d[:])
+		return maphash.Bytes(refHashSeed, buf[:n])
 	case sha256Digest:
+		n := copy(buf[:], name)
 		n += copy(buf[n:], d[:])
+		return maphash.Bytes(refHashSeed, buf[:n])
 	case otherDigest:
-		if n+int(d.sumLen) <= len(buf) {
+		if len(name)+int(d.sumLen) <= len(buf) {
+			n := copy(buf[:], name)
 			n += copy(buf[n:], d.sum[:d.sumLen])
-		} else {
-			h1 := maphash.String(refHashSeed, name)
-			h2 := maphash.Bytes(refHashSeed, d.sum[:d.sumLen])
-			return h1 ^ (h2 + 0x9e3779b97f4a7c15 + (h1 << 6) + (h1 >> 2))
+			return maphash.Bytes(refHashSeed, buf[:n])
 		}
+		return hashSlow(name, d.sum[:d.sumLen])
+	default:
+		return hashSlow(name, r.digest.bytes())
 	}
-	return maphash.Bytes(refHashSeed, buf[:n])
+}
+
+func hashSlow(name string, digest []byte) uint64 {
+	var h maphash.Hash
+	h.SetSeed(refHashSeed)
+	h.WriteString(name)
+	h.Write(digest)
+	return h.Sum64()
 }
 
 func (r Ref) Sum32() uint32 {
