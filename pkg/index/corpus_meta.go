@@ -205,7 +205,7 @@ func (c *Corpus) sizeMetaMaps(sample []metaShard, n, total int) {
 	}
 	c.blobs = make(map[blob.Ref]*corpusBlobMeta, estimate(rows))
 	for t, sampled := range types {
-		c.camBlobs[t] = make(map[blob.Ref]*corpusBlobMeta, estimate(sampled))
+		c.camBlobs[t] = make([]*corpusBlobMeta, 0, estimate(sampled))
 	}
 }
 
@@ -219,12 +219,7 @@ func (c *Corpus) mergeMetaShard(sh metaShard) {
 			panic("dup blob seen")
 		}
 		if t := m.camliTypeValue(); t != "" {
-			cm, ok := c.camBlobs[t]
-			if !ok {
-				cm = make(map[blob.Ref]*corpusBlobMeta)
-				c.camBlobs[t] = cm
-			}
-			cm[m.Ref] = m
+			c.camBlobs[t] = append(c.camBlobs[t], m)
 		}
 	}
 	c.sumBlobBytes += sh.bytes

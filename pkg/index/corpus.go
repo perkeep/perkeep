@@ -72,9 +72,9 @@ type Corpus struct {
 	blobs        map[blob.Ref]*corpusBlobMeta
 	sumBlobBytes int64
 
-	// camBlobs maps from camliType ("file") to blobref to the meta.
-	// The value is the same one in blobs.
-	camBlobs map[schema.CamliType]map[blob.Ref]*corpusBlobMeta
+	// camBlobs maps from camliType ("file") to the metas of that type.
+	// The values are the same ones in blobs.
+	camBlobs map[schema.CamliType][]*corpusBlobMeta
 
 	// TODO: add GoLLRB to vendor; keep sorted BlobMeta
 	keyId signerFromBlobrefMap
@@ -352,7 +352,7 @@ func (pm *PermanodeMeta) valuesAtSigner(at time.Time,
 func newCorpus() *Corpus {
 	c := &Corpus{
 		blobs:                   make(map[blob.Ref]*corpusBlobMeta),
-		camBlobs:                make(map[schema.CamliType]map[blob.Ref]*corpusBlobMeta),
+		camBlobs:                make(map[schema.CamliType][]*corpusBlobMeta),
 		files:                   make(map[blob.Ref]camtypes.FileInfo),
 		permanodes:              make(map[blob.Ref]*PermanodeMeta),
 		imageInfo:               make(map[blob.Ref]camtypes.ImageInfo),
@@ -769,14 +769,8 @@ func (c *Corpus) mergeBlobMeta(bm camtypes.BlobMeta) error {
 		c.brOfStr = nil
 	}
 	c.sumBlobBytes += int64(bm.Size)
-	if bm.CamliType != "" {
-		camliType := meta.camliType.Value()
-		m, ok := c.camBlobs[camliType]
-		if !ok {
-			m = make(map[blob.Ref]*corpusBlobMeta)
-			c.camBlobs[camliType] = m
-		}
-		m[bm.Ref] = meta
+	if camliType := meta.camliTypeValue(); camliType != "" {
+		c.camBlobs[camliType] = append(c.camBlobs[camliType], meta)
 	}
 	return nil
 }

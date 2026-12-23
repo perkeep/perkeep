@@ -21,8 +21,8 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"slices"
 	"testing"
-	"unique"
 	"unsafe"
 
 	"perkeep.org/pkg/blob"
@@ -49,22 +49,25 @@ func TestCorpusBlobMeta(t *testing.T) {
 				t.Fatalf("round trip = %+v; want %+v", got, want)
 			}
 			if typ == "" {
-				if meta.camliType != (unique.Handle[schema.CamliType]{}) {
-					t.Fatal("empty type did not use zero handle")
+				if meta.camliType != 0 {
+					t.Fatal("empty type did not use zero id")
 				}
 			} else {
-				if meta.camliType != unique.Make(typ) {
-					t.Fatal("type handle is not canonical")
+				if meta.camliType != camliTypeIDOf(typ) {
+					t.Fatal("type id is not canonical")
 				}
-				if typ != "future-schema-type" && meta.camliType != commonCamliTypeHandles[typ] {
-					t.Fatal("known type is missing its cached handle")
+				if meta.camliType.value() != typ {
+					t.Errorf("type id %d = %q; want %q", meta.camliType, meta.camliType.value(), typ)
+				}
+				if typ != "future-schema-type" && meta.camliType != commonCamliTypeIDs[typ] {
+					t.Fatal("known type is missing its stable id")
 				}
 			}
 		})
 	}
 	if unsafe.Sizeof(uintptr(0)) == 8 {
-		if got := unsafe.Sizeof(corpusBlobMeta{}); got != 32 {
-			t.Errorf("64-bit corpusBlobMeta size = %d; want 32", got)
+		if got := unsafe.Sizeof(corpusBlobMeta{}); got != 24 {
+			t.Errorf("64-bit corpusBlobMeta size = %d; want 24", got)
 		}
 	}
 }
@@ -78,7 +81,7 @@ func TestCorpusBlobMetaAPIs(t *testing.T) {
 		if err := c.mergeBlobMeta(bm); err != nil {
 			t.Fatal(err)
 		}
-		if typ != "" && c.camBlobs[typ][bm.Ref] != c.blobs[bm.Ref] {
+		if typ != "" && !slices.Contains(c.camBlobs[typ], c.blobs[bm.Ref]) {
 			t.Fatal("blobs and camBlobs did not share the compact record")
 		}
 		got, err := c.GetBlobMeta(context.Background(), bm.Ref)

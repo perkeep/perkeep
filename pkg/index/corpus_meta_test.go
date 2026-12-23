@@ -124,10 +124,28 @@ func TestScanMeta(t *testing.T) {
 		t.Errorf("camBlobs has %d types; want %d", len(got.camBlobs), len(want.camBlobs))
 	}
 	for typ, wm := range want.camBlobs {
-		if !maps.EqualFunc(got.camBlobs[typ], wm, func(a, b *corpusBlobMeta) bool { return *a == *b }) {
+		if !sameBlobMetas(got.camBlobs[typ], wm) {
 			t.Errorf("camBlobs[%q] differs from merging each row", typ)
 		}
 	}
+}
+
+// sameBlobMetas reports whether a and b contain the same records, in any order.
+func sameBlobMetas(a, b []*corpusBlobMeta) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byRef := make(map[blob.Ref]*corpusBlobMeta, len(a))
+	for _, m := range a {
+		byRef[m.Ref] = m
+	}
+	for _, m := range b {
+		got, ok := byRef[m.Ref]
+		if !ok || *got != *m {
+			return false
+		}
+	}
+	return true
 }
 
 // loadCorpusSerially loads the corpus from s the way scanFromStorage did
