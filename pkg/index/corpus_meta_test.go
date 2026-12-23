@@ -20,7 +20,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -111,10 +110,10 @@ func TestScanMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(got.blobs) != 3000 {
-		t.Errorf("loaded %d blobs; want 3000", len(got.blobs))
+	if got.blobs.len() != 3000 {
+		t.Errorf("loaded %d blobs; want 3000", got.blobs.len())
 	}
-	if !maps.EqualFunc(got.blobs, want.blobs, func(a, b *corpusBlobMeta) bool { return *a == *b }) {
+	if !sameBlobMaps(&got.blobs, &want.blobs) {
 		t.Error("blobs differ from merging each row")
 	}
 	if got.sumBlobBytes != want.sumBlobBytes {
@@ -124,10 +123,45 @@ func TestScanMeta(t *testing.T) {
 		t.Errorf("camBlobs has %d types; want %d", len(got.camBlobs), len(want.camBlobs))
 	}
 	for typ, wm := range want.camBlobs {
-		if !maps.EqualFunc(got.camBlobs[typ], wm, func(a, b *corpusBlobMeta) bool { return *a == *b }) {
+		if !sameCamBlobMetas(got, got.camBlobs[typ], want, wm) {
 			t.Errorf("camBlobs[%q] differs from merging each row", typ)
 		}
 	}
+}
+
+func sameBlobMaps(a, b *corpusBlobMap) bool {
+	if a.len() != b.len() {
+		return false
+	}
+	ok := true
+	a.forEach(func(am *corpusBlobMeta) bool {
+		bm := b.get(am.Ref)
+		if bm == nil || *am != *bm {
+			ok = false
+			return false
+		}
+		return true
+	})
+	return ok
+}
+
+func sameCamBlobMetas(ca *Corpus, a []uint32, cb *Corpus, b []uint32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	byRef := make(map[blob.Ref]corpusBlobMeta, len(a))
+	for _, id := range a {
+		m := ca.blobs.meta(id)
+		byRef[m.Ref] = *m
+	}
+	for _, id := range b {
+		m := cb.blobs.meta(id)
+		got, ok := byRef[m.Ref]
+		if !ok || got != *m {
+			return false
+		}
+	}
+	return true
 }
 
 // loadCorpusSerially loads the corpus from s the way scanFromStorage did
@@ -163,12 +197,70 @@ func loadCorpusSerially(t *testing.T, s sorted.KeyValue) *Corpus {
 		t.Fatal(err)
 	}
 	for _, pm := range c.permanodes {
-		if err := pm.restoreInvariants(c.keyId, c.IsDeleted); err != nil {
+		if err := pm.restoreInvariants(c, &c.claimAttrs, c.IsDeleted); err != nil {
 			t.Fatal(err)
 		}
 	}
 	c.building = false
 	return c
+}
+
+func samePermanodeMetas(a, b map[blob.Ref]*PermanodeMeta, ca, cb *Corpus) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for pn, am := range a {
+		bm, ok := b[pn]
+		if !ok || !reflect.DeepEqual(am.attr, bm.attr) || am.signerID != bm.signerID ||
+			!reflect.DeepEqual(am.signers, bm.signers) || len(am.Claims) != len(bm.Claims) {
+			return false
+		}
+		for i := range am.Claims {
+			if !reflect.DeepEqual(ca.materializeClaim(am.Claims[i]), cb.materializeClaim(bm.Claims[i])) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func materializedClaims(c *Corpus, claims []*corpusClaim) []camtypes.Claim {
+	out := make([]camtypes.Claim, len(claims))
+	for i, cl := range claims {
+		out[i] = c.materializeClaim(cl)
+	}
+	slices.SortFunc(out, func(a, b camtypes.Claim) int {
+		if cmp := strings.Compare(a.BlobRef.String(), b.BlobRef.String()); cmp != 0 {
+			return cmp
+		}
+		if a.MultiIndex != b.MultiIndex {
+			return a.MultiIndex - b.MultiIndex
+		}
+		if a.Date.Before(b.Date) {
+			return -1
+		}
+		if a.Date.After(b.Date) {
+			return 1
+		}
+		return strings.Compare(a.Attr, b.Attr)
+	})
+	return out
+}
+
+func sameClaimBack(a, b *Corpus) bool {
+	if len(a.claimBack) != len(b.claimBack) {
+		return false
+	}
+	for ref, ac := range a.claimBack {
+		bc, ok := b.claimBack[ref]
+		if !ok {
+			return false
+		}
+		if !reflect.DeepEqual(materializedClaims(a, ac), materializedClaims(b, bc)) {
+			return false
+		}
+	}
+	return true
 }
 
 // TestScanFromStorageParallel checks that loading the corpus in parallel
@@ -269,7 +361,9 @@ func TestScanFromStorageParallel(t *testing.T) {
 			t.Errorf("%s differs from loading serially", name)
 		}
 	}
-	check("permanodes", got.permanodes, want.permanodes)
+	if !samePermanodeMetas(got.permanodes, want.permanodes, got, want) {
+		t.Error("permanodes differs from loading serially")
+	}
 	check("files", got.files, want.files)
 	check("imageInfo", got.imageInfo, want.imageInfo)
 	check("fileWholeRef", got.fileWholeRef, want.fileWholeRef)
@@ -281,14 +375,9 @@ func TestScanFromStorageParallel(t *testing.T) {
 	check("fileParents", got.fileParents, want.fileParents)
 	check("permanodesSetByNodeType", got.permanodesSetByNodeType, want.permanodesSetByNodeType)
 	check("hasLegacySHA1", got.hasLegacySHA1, want.hasLegacySHA1)
-	// claimBack's slices aren't in any particular order.
-	byRef := func(a, b *camtypes.Claim) int { return strings.Compare(a.BlobRef.String(), b.BlobRef.String()) }
-	for _, m := range []map[blob.Ref][]*camtypes.Claim{got.claimBack, want.claimBack} {
-		for _, claims := range m {
-			slices.SortFunc(claims, byRef)
-		}
+	if !sameClaimBack(got, want) {
+		t.Error("claimBack differs from loading serially")
 	}
-	check("claimBack", got.claimBack, want.claimBack)
 	if len(got.permanodes) != numPermanodes || len(got.claimBack) == 0 || len(got.files) != 400 {
 		t.Errorf("loaded %d permanodes, %d claimBack entries, %d files; test data didn't load as intended",
 			len(got.permanodes), len(got.claimBack), len(got.files))
@@ -347,7 +436,7 @@ func TestScanFromStorageParallelMultiClaimDeletes(t *testing.T) {
 			if err := got.scanFromStorage(kv); err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(got.permanodes, want.permanodes) {
+			if !samePermanodeMetas(got.permanodes, want.permanodes, got, want) {
 				t.Error("parallel multi-claim replay differs from serial replay")
 			}
 			if got.IsDeleted(envelope) == undeleted {
@@ -360,8 +449,9 @@ func TestScanFromStorageParallelMultiClaimDeletes(t *testing.T) {
 				}
 				// Check the eagerly reconstructed caches themselves, not a
 				// historical fallback that could hide incorrect worker replay.
-				if values := got.permanodes[pn].attr["title"]; !slices.Equal(values, []string{title}) {
-					t.Errorf("cached title for %v = %v; want %q", pn, values, title)
+				attrs := got.permanodes[pn].attr
+				if values := attrs.multi["title"]; len(values) != 0 || attrs.single["title"] != title {
+					t.Errorf("cached title for %v = %q/%v; want %q", pn, attrs.single["title"], values, title)
 				}
 			}
 		})

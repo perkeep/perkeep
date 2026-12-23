@@ -1164,6 +1164,14 @@ func kvClaim(k, v string, blobParse func(string) (blob.Ref, bool)) (c camtypes.C
 }
 
 func (c *Corpus) kvClaimBytes(k, v []byte) (cl camtypes.Claim, ok bool) {
+	cc, ok := c.kvClaimCompact(k, v)
+	if !ok {
+		return camtypes.Claim{}, false
+	}
+	return c.materializeClaim(&cc), true
+}
+
+func (c *Corpus) kvClaimCompact(k, v []byte) (cl corpusClaim, ok bool) {
 	sep := []byte{'|'}
 	const nKeyPart, nValPart = 5, 4
 	if bytes.Count(k, sep) < nKeyPart-1 || bytes.Count(v, sep) < nValPart-1 {
@@ -1192,19 +1200,19 @@ func (c *Corpus) kvClaimBytes(k, v []byte) (cl camtypes.Claim, ok bool) {
 	if len(keyPart) == nKeyPart+1 {
 		var valid bool
 		childIndex, valid = parseClaimIndex(string(keyPart[nKeyPart]))
-		if !valid {
+		if !valid || childIndex > math.MaxUint16 {
 			return
 		}
 	}
-	signerRef, ok := c.blobParse(valPart[3])
+	_, signerID, ok := c.blobMetaParseID(valPart[3])
 	if !ok {
 		return
 	}
-	permaNode, ok := c.blobParse(keyPart[1])
+	_, permaNodeID, ok := c.blobMetaParseID(keyPart[1])
 	if !ok {
 		return
 	}
-	claimRef, ok := c.blobParse(keyPart[4])
+	claimRef, ok := c.blobMetaParseUncached(keyPart[4])
 	if !ok {
 		return
 	}
@@ -1215,22 +1223,24 @@ func (c *Corpus) kvClaimBytes(k, v []byte) (cl camtypes.Claim, ok bool) {
 	buf := byteBufPool.Get().(*bytes.Buffer)
 	defer byteBufPool.Put(buf)
 
-	urldBytes := func(p []byte) string {
+	unescape := func(p []byte) []byte {
 		buf.Reset()
 		buf.Grow(100)
-		b := buf.Bytes()[:0]
-		got, _ := escape.QueryUnescapeAppend(b, p)
-		return c.strB(got)
+		got, _ := escape.QueryUnescapeAppend(buf.Bytes()[:0], p)
+		return got
 	}
-	return camtypes.Claim{
-		BlobRef:    claimRef,
-		MultiIndex: childIndex,
-		Signer:     signerRef,
-		Permanode:  permaNode,
-		Date:       date,
-		Type:       urldBytes(valPart[0]),
-		Attr:       urldBytes(valPart[1]),
-		Value:      urldBytes(valPart[2]),
+	typ := claimTypeIDOf(c.strB(unescape(valPart[0])))
+	attr := c.claimAttrs.idBytes(unescape(valPart[1]))
+	value := c.strB(unescape(valPart[2]))
+	return corpusClaim{
+		blobRef:     claimRef,
+		signerID:    signerID,
+		permanodeID: permaNodeID,
+		date:        compactTimeFromTime(date),
+		typ:         typ,
+		attr:        attr,
+		value:       value,
+		multiIndex:  uint16(childIndex),
 	}, true
 }
 

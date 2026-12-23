@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/maphash"
 	"io"
 	"maps"
 	"reflect"
@@ -161,6 +162,49 @@ func (r Ref) DomID() string {
 		return ""
 	}
 	return "camli-" + r.String()
+}
+
+var refHashSeed = maphash.MakeSeed()
+
+// Hash64 returns a 64-bit hash of the reference for use in hash tables.
+// Invalid references hash to zero.
+func (r Ref) Hash64() uint64 {
+	if r.digest == nil {
+		return 0
+	}
+	name := string(r.digest.digestName())
+	var buf [64]byte
+	switch d := r.digest.(type) {
+	case sha1Digest:
+		n := copy(buf[:], name)
+		n += copy(buf[n:], d[:])
+		return maphash.Bytes(refHashSeed, buf[:n])
+	case sha224Digest:
+		n := copy(buf[:], name)
+		n += copy(buf[n:], d[:])
+		return maphash.Bytes(refHashSeed, buf[:n])
+	case sha256Digest:
+		n := copy(buf[:], name)
+		n += copy(buf[n:], d[:])
+		return maphash.Bytes(refHashSeed, buf[:n])
+	case otherDigest:
+		if len(name)+int(d.sumLen) <= len(buf) {
+			n := copy(buf[:], name)
+			n += copy(buf[n:], d.sum[:d.sumLen])
+			return maphash.Bytes(refHashSeed, buf[:n])
+		}
+		return hashSlow(name, d.sum[:d.sumLen])
+	default:
+		return hashSlow(name, r.digest.bytes())
+	}
+}
+
+func hashSlow(name string, digest []byte) uint64 {
+	var h maphash.Hash
+	h.SetSeed(refHashSeed)
+	h.WriteString(name)
+	h.Write(digest)
+	return h.Sum64()
 }
 
 func (r Ref) Sum32() uint32 {

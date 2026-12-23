@@ -65,16 +65,23 @@ type Corpus struct {
 	// It's used as a query cache invalidator.
 	gen int64
 
-	strs      map[string]string   // interned strings
-	brOfStr   map[string]blob.Ref // blob.Parse fast path
-	brInterns int64               // blob.Ref -> blob.Ref, via br method
+	strs      map[string]string // interned strings
+	brOfStr   map[string]uint32 // blob text -> metadata ID fast path
+	brInterns int64             // blob.Ref -> blob.Ref, via br method
 
-	blobs        map[blob.Ref]*corpusBlobMeta
+	claimArena   claimArena
+	claimAttrs   claimAttrTable
+	claimTargets map[*corpusClaim]*corpusBlobMeta
+
+	// extraMetas holds metadata for refs without a meta row, such as refs in
+	// public claims. Scan workers share this table with the parent.
+	extraMetas *extraMetaTable
+
+	blobs        corpusBlobMap
 	sumBlobBytes int64
 
-	// camBlobs maps from camliType ("file") to blobref to the meta.
-	// The value is the same one in blobs.
-	camBlobs map[schema.CamliType]map[blob.Ref]*corpusBlobMeta
+	// camBlobs maps from camliType ("file") to blob metadata IDs in blobs.
+	camBlobs map[schema.CamliType][]uint32
 
 	// TODO: add GoLLRB to vendor; keep sorted BlobMeta
 	keyId signerFromBlobrefMap
@@ -113,7 +120,7 @@ type Corpus struct {
 	// parent set A has a camliMembers B and C, it allows finding
 	// A from either B and C.
 	// The slice is not sorted.
-	claimBack map[blob.Ref][]*camtypes.Claim
+	claimBack map[blob.Ref][]*corpusClaim
 
 	// TODO: use deletedCache instead?
 	deletedBy map[blob.Ref]blob.Ref // key is deleted by value
@@ -187,56 +194,164 @@ func (c *Corpus) IsDeleted(br blob.Ref) bool {
 }
 
 type PermanodeMeta struct {
-	Claims []*camtypes.Claim // sorted by camtypes.ClaimsByDate
+	Claims []*corpusClaim // sorted by corpusClaimPtrsByDate
 
 	attr attrValues // attributes from all signers
 
-	// signer maps a signer's GPG ID (e.g. 2931A67C26F5ABDA) to the attrs for this
-	// signer.
-	signer map[string]attrValues
+	// signerID is the only signer's GPG ID when all claims have one signer.
+	// Its attributes are the same as attr. signers is populated only once a
+	// second signer appears, mapping GPG IDs to per-signer attributes.
+	signerID string
+	signers  map[string]attrValues
 }
 
-type attrValues map[string][]string
+// attrValues is the compact attribute cache for a permanode or one signer.
+// A set-attribute usually leaves an attribute with one value, so single-valued
+// attributes live in single as plain strings and multi holds only attributes
+// with at least two values. This avoids allocating a one-element []string per
+// set-attribute and keeps the common map value small.
+//
+// Invariants:
+//   - Values built by newAttrValues or clone have both maps non-nil. The zero
+//     value is a read-only empty cache; mutators must not be called on it.
+//   - An attribute name appears in at most one of single and multi. set-attribute
+//     deletes any multi entry, add-attribute promotes a single value into multi
+//     with two ordered values, and del-attribute demotes a one-value multi entry
+//     back into single.
+//   - multi slices preserve claim replay order. Repeated add-attribute values are
+//     kept; del-attribute removes all occurrences of the named value.
+//   - clone must duplicate both maps and every multi slice so per-signer caches
+//     can diverge. Value receivers work because the maps are initialized before
+//     use and map assignments mutate the shared map header; methods must never
+//     assign a new map to a field.
+//
+// Assumptions:
+//   - cacheAttrClaim is called with claims in replay order and only changes the
+//     cache for set-attribute, add-attribute, and del-attribute claims.
+//   - A PermanodeMeta with one signer shares its attr maps with that signer; a
+//     clone is made before the second signer starts diverging.
+type attrValues struct {
+	single map[string]string
+	multi  map[string][]string
+}
+
+func newAttrValues() attrValues {
+	return attrValues{
+		single: make(map[string]string),
+		multi:  make(map[string][]string),
+	}
+}
+
+func (m attrValues) clone() attrValues {
+	out := attrValues{
+		single: make(map[string]string, len(m.single)),
+		multi:  make(map[string][]string, len(m.multi)),
+	}
+	for a, v := range m.single {
+		out.single[a] = v
+	}
+	for a, vals := range m.multi {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		out.multi[a] = cp
+	}
+	return out
+}
+
+func (m attrValues) first(attr string) string {
+	if v, ok := m.single[attr]; ok {
+		return v
+	}
+	if vals := m.multi[attr]; len(vals) != 0 {
+		return vals[0]
+	}
+	return ""
+}
+
+func (m attrValues) appendValues(dst []string, attr string) []string {
+	if v, ok := m.single[attr]; ok {
+		return append(dst, v)
+	}
+	return append(dst, m.multi[attr]...)
+}
+
+func (m attrValues) has(attr, val string) bool {
+	if v, ok := m.single[attr]; ok {
+		return v == val
+	}
+	return slices.Contains(m.multi[attr], val)
+}
 
 // cacheAttrClaim applies attribute changes from cl.
-func (m attrValues) cacheAttrClaim(cl *camtypes.Claim) {
-	switch cl.Type {
-	case string(schema.SetAttributeClaim):
-		m[cl.Attr] = []string{cl.Value}
-	case string(schema.AddAttributeClaim):
-		m[cl.Attr] = append(m[cl.Attr], cl.Value)
-	case string(schema.DelAttributeClaim):
-		if cl.Value == "" {
-			delete(m, cl.Attr)
-		} else {
-			a, i := m[cl.Attr], 0
-			for _, v := range a {
-				if v != cl.Value {
-					a[i] = v
+func (m attrValues) cacheAttrClaim(typ claimTypeID, attr, value string) {
+	switch typ {
+	case claimTypeSetAttribute:
+		m.single[attr] = value
+		if m.multi != nil {
+			delete(m.multi, attr)
+		}
+	case claimTypeAddAttribute:
+		if vals, ok := m.multi[attr]; ok {
+			m.multi[attr] = append(vals, value)
+			return
+		}
+		if old, ok := m.single[attr]; ok {
+			m.multi[attr] = []string{old, value}
+			delete(m.single, attr)
+			return
+		}
+		m.single[attr] = value
+	case claimTypeDelAttribute:
+		if value == "" {
+			delete(m.single, attr)
+			if m.multi != nil {
+				delete(m.multi, attr)
+			}
+			return
+		}
+		if vals, ok := m.multi[attr]; ok {
+			i := 0
+			for _, v := range vals {
+				if v != value {
+					vals[i] = v
 					i++
 				}
 			}
-			m[cl.Attr] = a[:i]
+			vals = vals[:i]
+			switch len(vals) {
+			case 0:
+				delete(m.multi, attr)
+			case 1:
+				delete(m.multi, attr)
+				m.single[attr] = vals[0]
+			default:
+				m.multi[attr] = vals
+			}
+			return
+		}
+		if old, ok := m.single[attr]; ok && old == value {
+			delete(m.single, attr)
 		}
 	}
 }
 
 // restoreInvariants sorts claims by date and
 // recalculates latest attributes.
-func (pm *PermanodeMeta) restoreInvariants(signers signerFromBlobrefMap, deleted ...func(blob.Ref) bool) error {
-	sort.Sort(camtypes.ClaimPtrsByDate(pm.Claims))
-	return pm.replayAttrs(signers, deleted...)
+func (pm *PermanodeMeta) restoreInvariants(c *Corpus, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
+	sort.Sort(corpusClaimPtrsByDate(pm.Claims))
+	return pm.replayAttrs(c, attrs, deleted...)
 }
 
 // replayAttrs rebuilds attribute caches from an already sorted history.
-func (pm *PermanodeMeta) replayAttrs(signers signerFromBlobrefMap, deleted ...func(blob.Ref) bool) error {
-	pm.attr = make(attrValues)
-	pm.signer = make(map[string]attrValues)
+func (pm *PermanodeMeta) replayAttrs(c *Corpus, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
+	pm.attr = newAttrValues()
+	pm.signerID = ""
+	pm.signers = nil
 	for _, cl := range pm.Claims {
-		if len(deleted) != 0 && deleted[0](cl.BlobRef) {
+		if len(deleted) != 0 && deleted[0](cl.blobRef.ref()) {
 			continue
 		}
-		if err := pm.appendAttrClaim(cl, signers); err != nil {
+		if err := pm.appendAttrClaim(c, cl, attrs); err != nil {
 			return err
 		}
 	}
@@ -246,71 +361,61 @@ func (pm *PermanodeMeta) replayAttrs(signers signerFromBlobrefMap, deleted ...fu
 // fixupLastClaim fixes invariants on the assumption
 // that the all but the last element in Claims are sorted by date
 // and the last element is the only one not yet included in Attrs.
-func (pm *PermanodeMeta) fixupLastClaim(signers signerFromBlobrefMap, deleted ...func(blob.Ref) bool) error {
-	if pm.attr != nil {
+func (pm *PermanodeMeta) fixupLastClaim(c *Corpus, attrs *claimAttrTable, deleted ...func(blob.Ref) bool) error {
+	if pm.attr.single != nil {
 		n := len(pm.Claims)
-		if n < 2 || camtypes.ClaimPtrsByDate(pm.Claims).Less(n-2, n-1) {
+		if n < 2 || corpusClaimPtrsByDate(pm.Claims).Less(n-2, n-1) {
 			// already sorted, update Attrs from new Claim
-			if len(deleted) != 0 && deleted[0](pm.Claims[n-1].BlobRef) {
+			if len(deleted) != 0 && deleted[0](pm.Claims[n-1].blobRef.ref()) {
 				return nil
 			}
-			return pm.appendAttrClaim(pm.Claims[n-1], signers)
+			return pm.appendAttrClaim(c, pm.Claims[n-1], attrs)
 		}
 	}
-	return pm.restoreInvariants(signers, deleted...)
+	return pm.restoreInvariants(c, attrs, deleted...)
 }
 
 // appendAttrClaim stores permanode attributes
 // from cl in pm.attr and pm.signer[signerID[cl.Signer]].
 // The caller of appendAttrClaim is responsible for calling
 // it with claims sorted in camtypes.ClaimPtrsByDate order.
-func (pm *PermanodeMeta) appendAttrClaim(cl *camtypes.Claim, signers signerFromBlobrefMap) error {
-	signer, ok := signers[cl.Signer]
+func (pm *PermanodeMeta) appendAttrClaim(c *Corpus, cl *corpusClaim, attrs *claimAttrTable) error {
+	signerRef := c.metaByID(cl.signerID).ref()
+	signer, ok := c.keyId[signerRef]
 	if !ok {
-		return fmt.Errorf("claim %v has unknown signer %q", cl.BlobRef, cl.Signer)
+		return fmt.Errorf("claim %v has unknown signer %q", cl.blobRef.ref(), signerRef)
 	}
-	sc, ok := pm.signer[signer]
-	if !ok {
-		// Optimize for the case where cl.Signer of all claims are the same.
-		// Instead of having two identical attrValues copies in
-		// pm.attr and pm.signer[cl.Signer],
-		// use a single attrValues
-		// until there is at least a second signer.
-		switch len(pm.signer) {
-		case 0:
-			// Set up signer cache to reference
-			// the existing attrValues.
-			pm.attr.cacheAttrClaim(cl)
-			pm.signer[signer] = pm.attr
+	attr := attrs.name(cl.attr)
+	if pm.signers == nil {
+		if pm.signerID == "" {
+			pm.signerID = signer
+			pm.attr.cacheAttrClaim(cl.typ, attr, cl.value)
 			return nil
-
-		case 1:
-			// pm.signer has exactly one other signer,
-			// and its attrValues entry references pm.attr.
-			// Make a copy of pm.attr
-			// for this other signer now.
-			m := make(attrValues)
-			for a, v := range pm.attr {
-				xv := make([]string, len(v))
-				copy(xv, v)
-				m[a] = xv
-			}
-
-			for sig := range pm.signer {
-				pm.signer[sig] = m
-				break
-			}
 		}
-		sc = make(attrValues)
-		pm.signer[signer] = sc
+		if pm.signerID == signer {
+			// The single signer shares pm.attr.
+			pm.attr.cacheAttrClaim(cl.typ, attr, cl.value)
+			return nil
+		}
+		// A second signer appeared. Split the previous signer's copy off
+		// before applying this claim to pm.attr.
+		prev := pm.attr.clone()
+		pm.signers = map[string]attrValues{
+			pm.signerID: prev,
+			signer:      newAttrValues(),
+		}
+		pm.signerID = ""
+		pm.attr.cacheAttrClaim(cl.typ, attr, cl.value)
+		pm.signers[signer].cacheAttrClaim(cl.typ, attr, cl.value)
+		return nil
 	}
-
-	pm.attr.cacheAttrClaim(cl)
-
-	// Cache claim in sc only if sc != pm.attr.
-	if len(pm.signer) > 1 {
-		sc.cacheAttrClaim(cl)
+	sc, ok := pm.signers[signer]
+	if !ok {
+		sc = newAttrValues()
+		pm.signers[signer] = sc
 	}
+	pm.attr.cacheAttrClaim(cl.typ, attr, cl.value)
+	sc.cacheAttrClaim(cl.typ, attr, cl.value)
 	return nil
 }
 
@@ -327,15 +432,22 @@ func (pm *PermanodeMeta) appendAttrClaim(cl *camtypes.Claim, signers signerFromB
 func (pm *PermanodeMeta) valuesAtSigner(at time.Time,
 	signerFilter string) (v attrValues, ok bool) {
 
-	if pm.attr == nil {
-		return nil, false
+	if pm.attr.single == nil {
+		return attrValues{}, false
 	}
 
 	var m attrValues
 	if signerFilter != "" {
-		m = pm.signer[signerFilter]
-		if m == nil {
-			return nil, true
+		if pm.signers == nil {
+			if pm.signerID != signerFilter {
+				return attrValues{}, true
+			}
+			m = pm.attr
+		} else {
+			m = pm.signers[signerFilter]
+			if m.single == nil {
+				return attrValues{}, true
+			}
 		}
 	} else {
 		m = pm.attr
@@ -343,23 +455,22 @@ func (pm *PermanodeMeta) valuesAtSigner(at time.Time,
 	if at.IsZero() {
 		return m, true
 	}
-	if n := len(pm.Claims); n == 0 || !pm.Claims[n-1].Date.After(at) {
+	if n := len(pm.Claims); n == 0 || !pm.Claims[n-1].date.after(at) {
 		return m, true
 	}
-	return nil, false
+	return attrValues{}, false
 }
 
 func newCorpus() *Corpus {
 	c := &Corpus{
-		blobs:                   make(map[blob.Ref]*corpusBlobMeta),
-		camBlobs:                make(map[schema.CamliType]map[blob.Ref]*corpusBlobMeta),
+		camBlobs:                make(map[schema.CamliType][]uint32),
 		files:                   make(map[blob.Ref]camtypes.FileInfo),
 		permanodes:              make(map[blob.Ref]*PermanodeMeta),
 		imageInfo:               make(map[blob.Ref]camtypes.ImageInfo),
 		deletedBy:               make(map[blob.Ref]blob.Ref),
 		keyId:                   make(map[blob.Ref]string),
 		signerRefs:              make(map[string]SignerRefSet),
-		brOfStr:                 make(map[string]blob.Ref),
+		brOfStr:                 make(map[string]uint32),
 		fileWholeRef:            make(map[blob.Ref]blob.Ref),
 		fileOfWholeRef:          make(map[blob.Ref]blob.Ref),
 		moreFilesOfWholeRef:     make(map[blob.Ref][]blob.Ref),
@@ -371,10 +482,11 @@ func newCorpus() *Corpus {
 		mediaTags:               make(map[blob.Ref]map[string]string),
 		livePhotos:              make(map[string][]blob.Ref),
 		deletes:                 make(map[blob.Ref][]deletion),
-		claimBack:               make(map[blob.Ref][]*camtypes.Claim),
+		claimBack:               make(map[blob.Ref][]*corpusClaim),
 		permanodesSetByNodeType: make(map[string]set.Set[blob.Ref]),
 		dirChildren:             make(map[blob.Ref]map[blob.Ref]struct{}),
 		fileParents:             make(map[blob.Ref]map[blob.Ref]struct{}),
+		extraMetas:              newExtraMetaTable(),
 	}
 	c.permanodesByModtime = &lazySortedPermanodes{
 		c:      c,
@@ -530,7 +642,7 @@ func (c *Corpus) scanFromStorage(s sorted.KeyValue) error {
 		}
 		c.logf("stats: %.3f MiB mem: %d blobs (%.3f GiB) (%d schema (%d permanode, %d file (%d image), ...)",
 			float64(memUsed)/(1<<20),
-			len(c.blobs),
+			c.blobs.len(),
 			float64(c.sumBlobBytes)/(1<<30),
 			c.numSchemaBlobs(),
 			len(c.permanodes),
@@ -627,7 +739,7 @@ func (c *Corpus) addKeyID(mm *mutationMap) error {
 }
 
 func (c *Corpus) addBlob(ctx context.Context, br blob.Ref, mm *mutationMap) error {
-	_, dup := c.blobs[br]
+	_, dup := c.blobs.lookup(br)
 	if dup {
 		// A delete waiting for its target has already contributed metadata,
 		// but no deletion. Its dependency retry must still apply that deletion.
@@ -679,7 +791,7 @@ func (c *Corpus) addBlob(ctx context.Context, br blob.Ref, mm *mutationMap) erro
 		}
 	}
 	for pn := range replay {
-		if err := c.permanodes[pn].restoreInvariants(c.keyId, c.IsDeleted); err != nil {
+		if err := c.permanodes[pn].restoreInvariants(c, &c.claimAttrs, c.IsDeleted); err != nil {
 			return err
 		}
 	}
@@ -715,8 +827,8 @@ func (c *Corpus) replayDeletedClaims(deletes []schema.Claim) error {
 	}
 	for _, pm := range c.permanodes {
 		for _, cl := range pm.Claims {
-			if affected[cl.BlobRef] {
-				if err := pm.replayAttrs(c.keyId, c.IsDeleted); err != nil {
+			if affected[cl.blobRef.ref()] {
+				if err := pm.replayAttrs(c, &c.claimAttrs, c.IsDeleted); err != nil {
 					return err
 				}
 				break
@@ -757,11 +869,11 @@ func (c *Corpus) mergeMetaRow(k, v []byte) error {
 }
 
 func (c *Corpus) mergeBlobMeta(bm camtypes.BlobMeta) error {
-	if _, dup := c.blobs[bm.Ref]; dup {
+	meta := corpusBlobMetaFrom(bm)
+	id, dup := c.blobs.add(meta)
+	if dup {
 		panic("dup blob seen")
 	}
-	meta := newCorpusBlobMeta(bm)
-	c.blobs[bm.Ref] = meta
 	if !c.building {
 		// Live mutations may introduce metadata after a reference was cached.
 		// Discard the decoding cache so future parses use the metadata's Ref.
@@ -769,14 +881,8 @@ func (c *Corpus) mergeBlobMeta(bm camtypes.BlobMeta) error {
 		c.brOfStr = nil
 	}
 	c.sumBlobBytes += int64(bm.Size)
-	if bm.CamliType != "" {
-		camliType := meta.camliType.Value()
-		m, ok := c.camBlobs[camliType]
-		if !ok {
-			m = make(map[blob.Ref]*corpusBlobMeta)
-			c.camBlobs[camliType] = m
-		}
-		m[bm.Ref] = meta
+	if camliType := meta.camliType.value(); camliType != "" {
+		c.camBlobs[camliType] = append(c.camBlobs[camliType], id)
 	}
 	return nil
 }
@@ -798,34 +904,39 @@ func (c *Corpus) mergeClaimRow(k, v []byte) error {
 // mergeClaimRowWithFixup can defer replay until all children in an envelope
 // have been merged, avoiding quadratic work for out-of-order child rows.
 func (c *Corpus) mergeClaimRowWithFixup(k, v []byte, fixup bool) (blob.Ref, error) {
-	cl, ok := c.kvClaimBytes(k, v)
-	if !ok || !cl.Permanode.Valid() {
+	cl, ok := c.kvClaimCompact(k, v)
+	if !ok {
+		return blob.Ref{}, fmt.Errorf("bogus claim row: %q -> %q", k, v)
+	}
+	pnMeta := c.metaByID(cl.permanodeID)
+	if pnMeta == nil || !pnMeta.Ref.Valid() {
 		return blob.Ref{}, fmt.Errorf("bogus claim row: %q -> %q", k, v)
 	}
 
-	pn := cl.Permanode
+	pn := pnMeta.Ref
 	pm, ok := c.permanodes[pn]
 	if !ok {
 		pm = new(PermanodeMeta)
 		c.permanodes[pn] = pm
 	}
-	pm.Claims = append(pm.Claims, &cl)
+	pcl := c.allocClaim(cl)
+	pm.Claims = append(pm.Claims, pcl)
 	if !c.building && fixup {
 		// Unless we're still starting up (at which we sort at
 		// the end instead), keep claims sorted and attrs in sync.
-		if err := pm.fixupLastClaim(c.keyId, c.IsDeleted); err != nil {
+		if err := pm.fixupLastClaim(c, &c.claimAttrs, c.IsDeleted); err != nil {
 			return blob.Ref{}, err
 		}
 	}
 
-	if vbr, ok := c.blobParseString(cl.Value); ok {
-		c.claimBack[vbr] = append(c.claimBack[vbr], &cl)
+	if vbr, ok := c.blobParseOwnedString(cl.value); ok {
+		c.claimBack[vbr] = append(c.claimBack[vbr], pcl)
 	}
-	if cl.Attr == "camliNodeType" {
-		nodes := c.permanodesSetByNodeType[cl.Value]
+	if nodeTypeID, ok := c.claimAttrs.lookup("camliNodeType"); ok && cl.attr == nodeTypeID {
+		nodes := c.permanodesSetByNodeType[cl.value]
 		if nodes == nil {
 			nodes = make(set.Set[blob.Ref])
-			c.permanodesSetByNodeType[cl.Value] = nodes
+			c.permanodesSetByNodeType[cl.value] = nodes
 		}
 		nodes.Add(pn)
 	}
@@ -1076,39 +1187,110 @@ func (c *Corpus) mergeEXIFTagRow(k, v []byte) error {
 // access; holding only the parent index's RLock is not sufficient.
 // Metadata row keys bypass this cache because they are normally parsed once.
 func (c *Corpus) blobParse(v []byte) (br blob.Ref, ok bool) {
-	br, ok = c.brOfStr[string(v)]
-	if ok {
-		return
-	}
-	br, ok = blob.ParseBytes(v)
+	bm, ok := c.blobMetaParse(v)
 	if !ok {
-		return
+		return blob.Ref{}, false
+	}
+	return bm.Ref, true
+}
+
+func (c *Corpus) blobMetaParse(v []byte) (bm *corpusBlobMeta, ok bool) {
+	bm, _, ok = c.blobMetaParseID(v)
+	return bm, ok
+}
+
+func (c *Corpus) blobMetaParseID(v []byte) (bm *corpusBlobMeta, id uint32, ok bool) {
+	if id, ok := c.brOfStr[string(v)]; ok {
+		return c.metaByID(id), id, true
+	}
+	br, ok := blob.ParseBytes(v)
+	if !ok {
+		return nil, 0, false
+	}
+	bm, id = c.metaForRef(br)
+	if id&extraMetaIDFlag == 0 {
+		c.brInterns++
 	}
 	if c.brOfStr == nil {
-		c.brOfStr = make(map[string]blob.Ref)
+		c.brOfStr = make(map[string]uint32)
 	}
-	br = c.br(br)
-	c.brOfStr[string(v)] = br
-	return br, true
+	c.brOfStr[string(v)] = id
+	return bm, id, true
+}
+
+// blobMetaParseUncached is like blobMetaParse without adding the text to the
+// string cache. Use it for references that are normally unique, such as each
+// claim's own blob reference, so the temporary cache does not retain every
+// scanned row's text.
+func (c *Corpus) blobMetaParseUncached(v []byte) (bm *corpusBlobMeta, ok bool) {
+	br, ok := blob.ParseBytes(v)
+	if !ok {
+		return nil, false
+	}
+	if bm = c.blobs.get(br); bm != nil {
+		c.brInterns++
+		return bm, true
+	}
+	return &corpusBlobMeta{Ref: br}, true
 }
 
 // blobParseString shares blobParse's cache without copying strings on hits.
 // Like blobParse, it mutates the corpus and requires exclusive access.
 // Clone only successful misses: s may be a substring of a much larger row.
 func (c *Corpus) blobParseString(s string) (br blob.Ref, ok bool) {
-	if br, ok = c.brOfStr[s]; ok {
-		return
-	}
-	br, ok = blob.Parse(s)
+	bm, ok := c.blobMetaParseString(s)
 	if !ok {
-		return
+		return blob.Ref{}, false
+	}
+	return bm.Ref, true
+}
+
+func (c *Corpus) blobMetaParseString(s string) (bm *corpusBlobMeta, ok bool) {
+	if id, ok := c.brOfStr[s]; ok {
+		return c.metaByID(id), true
+	}
+	br, ok := blob.Parse(s)
+	if !ok {
+		return nil, false
+	}
+	bm, id := c.metaForRef(br)
+	if id&extraMetaIDFlag == 0 {
+		c.brInterns++
 	}
 	if c.brOfStr == nil {
-		c.brOfStr = make(map[string]blob.Ref)
+		c.brOfStr = make(map[string]uint32)
 	}
-	br = c.br(br)
-	c.brOfStr[strings.Clone(s)] = br
-	return br, true
+	c.brOfStr[strings.Clone(s)] = id
+	return bm, true
+}
+
+// blobParseOwnedString is like blobParseString for a string whose backing
+// storage is already owned by the corpus and may be cached without cloning.
+func (c *Corpus) blobParseOwnedString(s string) (br blob.Ref, ok bool) {
+	bm, ok := c.blobMetaParseOwnedString(s)
+	if !ok {
+		return blob.Ref{}, false
+	}
+	return bm.Ref, true
+}
+
+func (c *Corpus) blobMetaParseOwnedString(s string) (bm *corpusBlobMeta, ok bool) {
+	if id, ok := c.brOfStr[s]; ok {
+		return c.metaByID(id), true
+	}
+	br, ok := blob.Parse(s)
+	if !ok {
+		return nil, false
+	}
+	bm, id := c.metaForRef(br)
+	if id&extraMetaIDFlag == 0 {
+		c.brInterns++
+	}
+	if c.brOfStr == nil {
+		c.brOfStr = make(map[string]uint32)
+	}
+	c.brOfStr[s] = id
+	return bm, true
 }
 
 // str returns s, interned.
@@ -1144,7 +1326,7 @@ func (c *Corpus) strB(b []byte) string {
 
 // br returns br, interned.
 func (c *Corpus) br(br blob.Ref) blob.Ref {
-	if bm, ok := c.blobs[br]; ok {
+	if bm := c.blobs.get(br); bm != nil {
 		c.brInterns++
 		return bm.Ref
 	}
@@ -1161,16 +1343,16 @@ func (c *Corpus) br(br blob.Ref) blob.Ref {
 // If fn returns false, iteration ends.
 func (c *Corpus) EnumerateCamliBlobs(camType schema.CamliType, fn func(camtypes.BlobMeta) bool) {
 	if camType != "" {
-		for _, bm := range c.camBlobs[camType] {
-			if !fn(bm.blobMeta()) {
+		for _, id := range c.camBlobs[camType] {
+			if !fn(c.blobs.meta(id).blobMeta()) {
 				return
 			}
 		}
 		return
 	}
-	for _, m := range c.camBlobs {
-		for _, bm := range m {
-			if !fn(bm.blobMeta()) {
+	for _, ids := range c.camBlobs {
+		for _, id := range ids {
+			if !fn(c.blobs.meta(id).blobMeta()) {
 				return
 			}
 		}
@@ -1181,11 +1363,9 @@ func (c *Corpus) EnumerateCamliBlobs(camType schema.CamliType, fn func(camtypes.
 // order.
 // If fn returns false, iteration ends.
 func (c *Corpus) EnumerateBlobMeta(fn func(camtypes.BlobMeta) bool) {
-	for _, bm := range c.blobs {
-		if !fn(bm.blobMeta()) {
-			return
-		}
-	}
+	c.blobs.forEach(func(bm *corpusBlobMeta) bool {
+		return fn(bm.blobMeta())
+	})
 }
 
 // pnAndTime is a value type wrapping a permanode blobref and its modtime.
@@ -1277,7 +1457,7 @@ func (lsp *lazySortedPermanodes) sorted(reverse bool) []pnAndTime {
 
 func (c *Corpus) enumeratePermanodes(fn func(camtypes.BlobMeta) bool, pns []pnAndTime) {
 	for _, cand := range pns {
-		bm := c.blobs[cand.pn]
+		bm := c.blobs.get(cand.pn)
 		if bm == nil {
 			continue
 		}
@@ -1337,7 +1517,7 @@ func (c *Corpus) enumeratePermanodesIn(fn func(camtypes.BlobMeta) bool, pns []bl
 
 // EnumerateSingleBlob calls fn with br's BlobMeta if br exists in the corpus.
 func (c *Corpus) EnumerateSingleBlob(fn func(camtypes.BlobMeta) bool, br blob.Ref) {
-	if bm := c.blobs[br]; bm != nil {
+	if bm := c.blobs.get(br); bm != nil {
 		fn(bm.blobMeta())
 	}
 }
@@ -1349,7 +1529,7 @@ func (c *Corpus) EnumeratePermanodesByNodeTypes(fn func(camtypes.BlobMeta) bool,
 	for _, t := range camliNodeTypes {
 		set := c.permanodesSetByNodeType[t]
 		for br := range set {
-			if bm := c.blobs[br]; bm != nil {
+			if bm := c.blobs.get(br); bm != nil {
 				if !fn(bm.blobMeta()) {
 					return
 				}
@@ -1359,8 +1539,8 @@ func (c *Corpus) EnumeratePermanodesByNodeTypes(fn func(camtypes.BlobMeta) bool,
 }
 
 func (c *Corpus) GetBlobMeta(ctx context.Context, br blob.Ref) (camtypes.BlobMeta, error) {
-	bm, ok := c.blobs[br]
-	if !ok {
+	bm := c.blobs.get(br)
+	if bm == nil {
 		return camtypes.BlobMeta{}, os.ErrNotExist
 	}
 	return bm.blobMeta(), nil
@@ -1445,21 +1625,25 @@ func (c *Corpus) pnCamliContent(pn blob.Ref) (cc blob.Ref, t time.Time, ok bool)
 	if !ok {
 		return
 	}
+	camliContentID, hasCamliContent := c.claimAttrs.lookup("camliContent")
+	if !hasCamliContent {
+		return
+	}
 	for _, cl := range pm.Claims {
-		if c.IsDeleted(cl.BlobRef) {
+		if c.IsDeleted(cl.blobRef.ref()) {
 			continue
 		}
-		if cl.Attr != "camliContent" {
+		if cl.attr != camliContentID {
 			continue
 		}
-		// TODO: pass down the 'PermanodeConstraint.At' parameter, and then do: if cl.Date.After(at) { continue }
-		switch cl.Type {
-		case string(schema.DelAttributeClaim):
+		// TODO: pass down the 'PermanodeConstraint.At' parameter, and then do: if cl.date.after(at) { continue }
+		switch cl.typ {
+		case claimTypeDelAttribute:
 			cc = blob.Ref{}
 			t = time.Time{}
-		case string(schema.SetAttributeClaim):
-			cc = blob.ParseOrZero(cl.Value)
-			t = cl.Date
+		case claimTypeSetAttribute:
+			cc = blob.ParseOrZero(cl.value)
+			t = cl.date.time()
 		}
 	}
 	return cc, t, cc.Valid()
@@ -1484,11 +1668,11 @@ func (c *Corpus) PermanodeModtime(pn blob.Ref) (t time.Time, ok bool) {
 	// itself. Even though the permanode blob sometimes has the
 	// GPG signature time, we intentionally ignore it.
 	for _, cl := range pm.Claims {
-		if c.IsDeleted(cl.BlobRef) {
+		if c.IsDeleted(cl.blobRef.ref()) {
 			continue
 		}
-		if cl.Date.After(t) {
-			t = cl.Date
+		if cl.date.after(t) {
+			t = cl.date.time()
 		}
 	}
 	return t, !t.IsZero()
@@ -1514,14 +1698,10 @@ func (c *Corpus) PermanodeAttrValue(permaNode blob.Ref,
 	}
 
 	if values, ok := pm.valuesAtSigner(at, signerFilter); ok {
-		v := values[attr]
-		if len(v) == 0 {
-			return ""
-		}
-		return v[0]
+		return values.first(attr)
 	}
 
-	return claimPtrsAttrValue(c.liveClaims(pm.Claims), attr, at, signerRefs)
+	return corpusClaimsAttrValue(c, &c.claimAttrs, c.liveClaims(pm.Claims), attr, at, signerRefs)
 }
 
 // permanodeAttrsOrClaims returns the best available source
@@ -1545,18 +1725,18 @@ func (c *Corpus) PermanodeAttrValue(permaNode blob.Ref,
 //
 // The returned values must not be changed by the caller.
 func (c *Corpus) permanodeAttrsOrClaims(permaNode blob.Ref,
-	at time.Time, signerID string) (m map[string][]string, claims []*camtypes.Claim) {
+	at time.Time, signerID string) (m attrValues, attrsOK bool, claims []*corpusClaim) {
 
 	pm, ok := c.permanodes[permaNode]
 	if !ok {
-		return nil, nil
+		return attrValues{}, false, nil
 	}
 
-	m, ok = pm.valuesAtSigner(at, signerID)
-	if ok {
-		return m, nil
+	m, attrsOK = pm.valuesAtSigner(at, signerID)
+	if attrsOK {
+		return m, true, nil
 	}
-	return nil, c.liveClaims(pm.Claims)
+	return attrValues{}, false, c.liveClaims(pm.Claims)
 }
 
 // AppendPermanodeAttrValues appends to dst all the values for the attribute
@@ -1583,39 +1763,43 @@ func (c *Corpus) AppendPermanodeAttrValues(dst []string,
 		}
 	}
 	if values, ok := pm.valuesAtSigner(at, signerFilter); ok {
-		return append(dst, values[attr]...)
+		return values.appendValues(dst, attr)
+	}
+	attrID, hasAttr := c.claimAttrs.lookup(attr)
+	if !hasAttr {
+		return dst
 	}
 	if at.IsZero() {
 		at = time.Now()
 	}
 	for _, cl := range pm.Claims {
-		if c.IsDeleted(cl.BlobRef) {
+		if c.IsDeleted(cl.blobRef.ref()) {
 			continue
 		}
-		if cl.Attr != attr || cl.Date.After(at) {
+		if cl.attr != attrID || cl.date.after(at) {
 			continue
 		}
-		if len(signerRefs) > 0 && !signerRefs.blobMatches(cl.Signer) {
+		if len(signerRefs) > 0 && !signerRefs.blobMatches(c.metaByID(cl.signerID).ref()) {
 			continue
 		}
-		switch cl.Type {
-		case string(schema.DelAttributeClaim):
-			if cl.Value == "" {
+		switch cl.typ {
+		case claimTypeDelAttribute:
+			if cl.value == "" {
 				dst = dst[:0] // delete all
 			} else {
 				for i := 0; i < len(dst); i++ {
 					v := dst[i]
-					if v == cl.Value {
+					if v == cl.value {
 						copy(dst[i:], dst[i+1:])
 						dst = dst[:len(dst)-1]
 						i--
 					}
 				}
 			}
-		case string(schema.SetAttributeClaim):
-			dst = append(dst[:0], cl.Value)
-		case string(schema.AddAttributeClaim):
-			dst = append(dst, cl.Value)
+		case claimTypeSetAttribute:
+			dst = append(dst[:0], cl.value)
+		case claimTypeAddAttribute:
+			dst = append(dst, cl.value)
 		}
 	}
 	return dst
@@ -1637,19 +1821,26 @@ func (c *Corpus) AppendClaims(ctx context.Context, dst []camtypes.Claim, permaNo
 		}
 	}
 
+	var attrID uint32
+	if attrFilter != "" {
+		var hasAttr bool
+		if attrID, hasAttr = c.claimAttrs.lookup(attrFilter); !hasAttr {
+			return dst, nil
+		}
+	}
 	for _, cl := range pm.Claims {
-		if c.IsDeleted(cl.BlobRef) {
+		if c.IsDeleted(cl.blobRef.ref()) {
 			continue
 		}
 
-		if len(signerRefs) > 0 && !signerRefs.blobMatches(cl.Signer) {
+		if len(signerRefs) > 0 && !signerRefs.blobMatches(c.metaByID(cl.signerID).ref()) {
 			continue
 		}
 
-		if attrFilter != "" && cl.Attr != attrFilter {
+		if attrFilter != "" && cl.attr != attrID {
 			continue
 		}
-		dst = append(dst, *cl)
+		dst = append(dst, c.materializeClaim(cl))
 	}
 	return dst, nil
 }
@@ -1821,13 +2012,14 @@ func (c *Corpus) ForeachClaim(permaNode blob.Ref, at time.Time, fn func(*camtype
 		return
 	}
 	for _, cl := range pm.Claims {
-		if c.IsDeleted(cl.BlobRef) {
+		if c.IsDeleted(cl.blobRef.ref()) {
 			continue
 		}
-		if !at.IsZero() && cl.Date.After(at) {
+		if !at.IsZero() && cl.date.after(at) {
 			continue
 		}
-		if !fn(cl) {
+		out := c.materializeClaim(cl)
+		if !fn(&out) {
 			return
 		}
 	}
@@ -1840,13 +2032,14 @@ func (c *Corpus) ForeachClaim(permaNode blob.Ref, at time.Time, fn func(*camtype
 // Iteration is in an undefined order.
 func (c *Corpus) ForeachClaimBack(value blob.Ref, at time.Time, fn func(*camtypes.Claim) bool) {
 	for _, cl := range c.claimBack[value] {
-		if c.IsDeleted(cl.BlobRef) {
+		if c.IsDeleted(cl.blobRef.ref()) {
 			continue
 		}
-		if !at.IsZero() && cl.Date.After(at) {
+		if !at.IsZero() && cl.date.after(at) {
 			continue
 		}
-		if !fn(cl) {
+		out := c.materializeClaim(cl)
+		if !fn(&out) {
 			return
 		}
 	}
@@ -1861,31 +2054,35 @@ func (c *Corpus) PermanodeHasAttrValue(pn blob.Ref, at time.Time, attr, val stri
 		return false
 	}
 	if values, ok := pm.valuesAtSigner(at, ""); ok {
-		return slices.Contains(values[attr], val)
+		return values.has(attr, val)
+	}
+	attrID, hasAttr := c.claimAttrs.lookup(attr)
+	if !hasAttr {
+		return false
 	}
 	if at.IsZero() {
 		at = time.Now()
 	}
 	ret := false
 	for _, cl := range pm.Claims {
-		if c.IsDeleted(cl.BlobRef) {
+		if c.IsDeleted(cl.blobRef.ref()) {
 			continue
 		}
-		if cl.Attr != attr {
+		if cl.attr != attrID {
 			continue
 		}
-		if cl.Date.After(at) {
+		if cl.date.after(at) {
 			break
 		}
-		switch cl.Type {
-		case string(schema.DelAttributeClaim):
-			if cl.Value == "" || cl.Value == val {
+		switch cl.typ {
+		case claimTypeDelAttribute:
+			if cl.value == "" || cl.value == val {
 				ret = false
 			}
-		case string(schema.SetAttributeClaim):
-			ret = (cl.Value == val)
-		case string(schema.AddAttributeClaim):
-			if cl.Value == val {
+		case claimTypeSetAttribute:
+			ret = cl.value == val
+		case claimTypeAddAttribute:
+			if cl.value == val {
 				ret = true
 			}
 		}
@@ -1901,13 +2098,13 @@ func SetVerboseCorpusLogging(v bool) {
 
 // liveClaims filters deleted envelopes when a historical query cannot use the
 // current attribute cache. Most indexes have no deletions and need no copy.
-func (c *Corpus) liveClaims(claims []*camtypes.Claim) []*camtypes.Claim {
+func (c *Corpus) liveClaims(claims []*corpusClaim) []*corpusClaim {
 	if len(c.deletes) == 0 {
 		return claims
 	}
-	var live []*camtypes.Claim
+	var live []*corpusClaim
 	for _, cl := range claims {
-		if !c.IsDeleted(cl.BlobRef) {
+		if !c.IsDeleted(cl.blobRef.ref()) {
 			live = append(live, cl)
 		}
 	}

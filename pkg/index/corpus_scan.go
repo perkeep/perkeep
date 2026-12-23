@@ -20,6 +20,7 @@ import (
 	"context"
 	"maps"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -70,6 +71,7 @@ func (c *Corpus) newScanWorker() *Corpus {
 	w.logger = c.logger
 	w.building = true
 	w.blobs = c.blobs
+	w.extraMetas = c.extraMetas
 	w.keyId = c.keyId
 	return w
 }
@@ -129,7 +131,7 @@ func (c *Corpus) scanRest(s sorted.KeyValue) error {
 			// its permanodes, so they can be put in order now. The
 			// parent corpus's deletion map is complete and read-only.
 			for _, pm := range w.permanodes {
-				if err := pm.restoreInvariants(c.keyId, c.IsDeleted); err != nil {
+				if err := pm.restoreInvariants(c, &w.claimAttrs, c.IsDeleted); err != nil {
 					return err
 				}
 			}
@@ -161,6 +163,21 @@ func (w *Corpus) scanRange(s sorted.KeyValue, r keyRange, fn func(c *Corpus, k, 
 // their maps have different keys, except for claimBack and
 // permanodesSetByNodeType, whose values are combined.
 func (c *Corpus) mergeScanWorkers(workers []*Corpus) {
+	for _, w := range workers {
+		if len(w.claimAttrs.names) == 0 {
+			continue
+		}
+		remap := make([]uint32, len(w.claimAttrs.names))
+		for i := 1; i < len(remap); i++ {
+			remap[i] = c.claimAttrs.id(w.claimAttrs.names[i])
+		}
+		for _, pm := range w.permanodes {
+			for _, cl := range pm.Claims {
+				cl.attr = remap[cl.attr]
+			}
+			pm.Claims = slices.Clip(pm.Claims)
+		}
+	}
 	mergeDisjoint(&c.files, workers, func(w *Corpus) map[blob.Ref]camtypes.FileInfo { return w.files })
 	mergeDisjoint(&c.permanodes, workers, func(w *Corpus) map[blob.Ref]*PermanodeMeta { return w.permanodes })
 	mergeDisjoint(&c.imageInfo, workers, func(w *Corpus) map[blob.Ref]camtypes.ImageInfo { return w.imageInfo })
@@ -180,7 +197,11 @@ func (c *Corpus) mergeScanWorkers(workers []*Corpus) {
 	for _, w := range workers {
 		for br, claims := range w.claimBack {
 			// The order of a claimBack slice doesn't matter.
-			c.claimBack[br] = append(c.claimBack[br], claims...)
+			if dst, ok := c.claimBack[br]; ok {
+				c.claimBack[br] = append(dst, claims...)
+			} else {
+				c.claimBack[br] = claims
+			}
 		}
 		for nodeType, pns := range w.permanodesSetByNodeType {
 			if dst, ok := c.permanodesSetByNodeType[nodeType]; ok {
@@ -188,6 +209,12 @@ func (c *Corpus) mergeScanWorkers(workers []*Corpus) {
 			} else {
 				c.permanodesSetByNodeType[nodeType] = pns
 			}
+		}
+		for cl, target := range w.claimTargets {
+			if c.claimTargets == nil {
+				c.claimTargets = make(map[*corpusClaim]*corpusBlobMeta)
+			}
+			c.claimTargets[cl] = target
 		}
 		c.hasLegacySHA1 = c.hasLegacySHA1 || w.hasLegacySHA1
 		c.brInterns += w.brInterns
