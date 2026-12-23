@@ -194,9 +194,44 @@ func (t compactTime) after(at time.Time) bool {
 }
 
 // corpusClaim is the compact, long-lived representation of a camtypes.Claim.
-// Refs point to the corpus's shared corpusBlobMeta records, and the date and
-// claim type are compacted. A claim's Target is stored separately by Corpus,
-// since claim rows do not encode it.
+// On 64-bit platforms it is 64 bytes, down from 144 bytes for camtypes.Claim.
+// Records are allocated by Corpus.allocClaim from claimArena slabs, so pointers
+// to them are stable and can be shared by PermanodeMeta.Claims and claimBack
+// without one heap object per claim.
+//
+// Fields and ownership:
+//   - value is the claim value string; attr is an ID into Corpus.claimAttrs
+//     (zero is the empty attribute); typ is a claimTypeID; date is a compactTime.
+//   - blobRef, signer, and permanode point at shared corpusBlobMeta records.
+//     They may be nil for invalid or zero refs supplied through the public
+//     conversion helper; ref() returns a zero blob.Ref for nil.
+//   - multiIndex is the child ordinal within a multi-claim envelope. It is stored
+//     in uint16; claim rows with larger ordinals are rejected by the parser.
+//   - Target is not stored here because indexed claim rows do not encode it.
+//     Corpus.claimTargets holds targets for public-origin claims keyed by the
+//     allocated claim pointer.
+//
+// Invariants:
+//   - attr IDs belong to the Corpus.claimAttrs table that owns this claim. Scan
+//     workers intern into their own table and mergeScanWorkers remaps every
+//     claim's attr ID to the parent table before the worker is discarded.
+//   - Ref ordering and equality use the referenced blob.Ref values, never the
+//     pointer identities; separate workers may allocate equal Ref records.
+//   - Claims are immutable after publication, except for that one-time attr ID
+//     remap in mergeScanWorkers. Sorting reorders []*corpusClaim, not records.
+//   - The date's sec/nsec identify the instant for comparison and replay; offset
+//     is retained only to reproduce time.Location behavior and RFC3339 spelling
+//     for unknown-zone claims.
+//   - The strings held by a claim must outlive it and must not be substrings of a
+//     row buffer. Parser strings are interned or arena-owned by claimAttrs.
+//
+// Assumptions:
+//   - Corpus is single-writer under the index lock. Reads may run concurrently,
+//     so published records are never mutated.
+//   - claimArena chunks have fixed capacity and never move, so pointers into them
+//     remain valid for the life of the Corpus.
+//   - materialization through Corpus.materializeClaim is required to resolve attr
+//     names, unknown claim types, and targets.
 type corpusClaim struct {
 	value      string
 	date       compactTime

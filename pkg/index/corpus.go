@@ -202,6 +202,31 @@ type PermanodeMeta struct {
 	signers  map[string]attrValues
 }
 
+// attrValues is the compact attribute cache for a permanode or one signer.
+// A set-attribute usually leaves an attribute with one value, so single-valued
+// attributes live in single as plain strings and multi holds only attributes
+// with at least two values. This avoids allocating a one-element []string per
+// set-attribute and keeps the common map value small.
+//
+// Invariants:
+//   - Values built by newAttrValues or clone have both maps non-nil. The zero
+//     value is a read-only empty cache; mutators must not be called on it.
+//   - An attribute name appears in at most one of single and multi. set-attribute
+//     deletes any multi entry, add-attribute promotes a single value into multi
+//     with two ordered values, and del-attribute demotes a one-value multi entry
+//     back into single.
+//   - multi slices preserve claim replay order. Repeated add-attribute values are
+//     kept; del-attribute removes all occurrences of the named value.
+//   - clone must duplicate both maps and every multi slice so per-signer caches
+//     can diverge. Value receivers work because the maps are initialized before
+//     use and map assignments mutate the shared map header; methods must never
+//     assign a new map to a field.
+//
+// Assumptions:
+//   - cacheAttrClaim is called with claims in replay order and only changes the
+//     cache for set-attribute, add-attribute, and del-attribute claims.
+//   - A PermanodeMeta with one signer shares its attr maps with that signer; a
+//     clone is made before the second signer starts diverging.
 type attrValues struct {
 	single map[string]string
 	multi  map[string][]string

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/maphash"
 	"io"
 	"maps"
 	"reflect"
@@ -163,26 +164,19 @@ func (r Ref) DomID() string {
 	return "camli-" + r.String()
 }
 
+var refHashSeed = maphash.MakeSeed()
+
 // Hash64 returns a 64-bit hash of the reference for use in hash tables.
 // Invalid references hash to zero.
 func (r Ref) Hash64() uint64 {
 	if r.digest == nil {
 		return 0
 	}
-	const (
-		fnvOffset = 14695981039346656037
-		fnvPrime  = 1099511628211
-	)
-	h := uint64(fnvOffset)
-	name := r.digest.digestName()
-	h = (h ^ uint64(len(name))) * fnvPrime
-	for i := 0; i < len(name); i++ {
-		h = (h ^ uint64(name[i])) * fnvPrime
-	}
-	for _, b := range r.digest.bytes() {
-		h = (h ^ uint64(b)) * fnvPrime
-	}
-	return h ^ (h >> 32)
+	var h maphash.Hash
+	h.SetSeed(refHashSeed)
+	h.WriteString(string(r.digest.digestName()))
+	h.Write(r.digest.bytes())
+	return h.Sum64()
 }
 
 func (r Ref) Sum32() uint32 {

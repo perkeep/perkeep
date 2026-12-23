@@ -30,9 +30,32 @@ import (
 type camliTypeID uint32
 
 // corpusBlobMeta is the compact, long-lived representation of a BlobMeta.
-// On 64-bit platforms it is 24 bytes rather than 40, reducing each separately
-// allocated record from the 48-byte size class to the 24-byte size class.
-// A zero camliType represents a non-schema blob.
+// On 64-bit platforms it is 24 bytes (Ref interface 16 bytes, Size 4 bytes,
+// camliType 4 bytes) instead of 40 bytes. Records normally live in fixed-size
+// chunks owned by corpusBlobMap's arena and are identified by 1-based uint32
+// arena IDs. Claims and map lookups hold *corpusBlobMeta pointers, and camBlobs
+// stores IDs. A zero camliType represents a non-schema blob.
+//
+// Invariants:
+//   - A record published into corpusBlobMap is never copied or moved afterward:
+//     its pointer is shared by claims, and its ID is shared by map slots and
+//     camBlobs. The arena allocates fixed-capacity chunks so appending more
+//     records never reallocates existing chunk backing arrays.
+//   - Blob references are unique keys in corpusBlobMap. Duplicate metadata for a
+//     Ref is rejected by the merge paths, and arena IDs are nonzero.
+//   - Size is the blob size and camliType is zero for non-schema blobs or a
+//     stable known-type ID (1..len(knownCamliTypes)) or an interned unknown-type
+//     ID from otherCamliTypes.
+//   - blobMeta() expands the record at the public API boundary without mutating
+//     it.
+//
+// Assumptions:
+//   - Records in the arena are immutable after insertion; len(c.blobs) and the
+//     arena positions only grow except when sizeMetaMaps initializes the map
+//     before any records are published during a startup scan.
+//   - Out-of-band records created by blobMetaParse or claimExtraMetas for refs
+//     without a meta row have zero Size and camliType and are deliberately not
+//     inserted into corpusBlobMap or camBlobs.
 type corpusBlobMeta struct {
 	Ref       blob.Ref
 	Size      uint32
