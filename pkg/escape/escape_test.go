@@ -1,6 +1,10 @@
 package escape
 
-import "testing"
+import (
+	"net/url"
+	"strings"
+	"testing"
+)
 
 func TestQueryUnescapeAppend(t *testing.T) {
 	tests := []struct {
@@ -50,5 +54,37 @@ func TestAllocs(t *testing.T) {
 	})
 	if n != 0 {
 		t.Errorf("QueryUnescapeAppend allocs = %v; want 0", n)
+	}
+}
+
+func TestQueryEscapeAppend(t *testing.T) {
+	for i := range 256 {
+		s := string([]byte{byte(i)})
+		got := QueryEscapeAppend([]byte("prefix-"), s)
+		want := "prefix-" + url.QueryEscape(s)
+		if string(got) != want {
+			t.Errorf("QueryEscapeAppend(%q) = %q; want %q", s, got, want)
+		}
+	}
+	for _, s := range []string{"", "hello world", "a+b/c?d=e&f", "über café", strings.Repeat("x y+", 100)} {
+		got := QueryEscapeAppend([]byte("prefix-"), s)
+		want := "prefix-" + url.QueryEscape(s)
+		if string(got) != want {
+			t.Errorf("QueryEscapeAppend(%q) = %q; want %q", s, got, want)
+		}
+	}
+}
+
+func TestQueryEscapeAppendAllocs(t *testing.T) {
+	buf := make([]byte, 0, 256)
+	var got []byte
+	n := testing.AllocsPerRun(100, func() {
+		got = QueryEscapeAppend(buf[:0], "hello world+more")
+	})
+	if n != 0 {
+		t.Errorf("QueryEscapeAppend allocs = %v; want 0", n)
+	}
+	if string(got) != url.QueryEscape("hello world+more") {
+		t.Errorf("QueryEscapeAppend = %q; want %q", got, url.QueryEscape("hello world+more"))
 	}
 }

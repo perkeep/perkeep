@@ -50,6 +50,7 @@ import (
 	"perkeep.org/internal/media/quicktime"
 	"perkeep.org/pkg/blob"
 	"perkeep.org/pkg/blobserver"
+	"perkeep.org/pkg/escape"
 	"perkeep.org/pkg/jsonsign"
 	"perkeep.org/pkg/schema"
 	"perkeep.org/pkg/sorted"
@@ -1264,7 +1265,7 @@ func (x *exifIndexer) indexTag(dirID int, tag *tiff.Tag) {
 			return
 		}
 		if containsUnsafeRawStrByte(str) {
-			val.WriteString(urle(str))
+			val.Write(escape.QueryEscapeAppend(val.AvailableBuffer(), str))
 		} else {
 			val.WriteString(str)
 		}
