@@ -172,11 +172,26 @@ func (r Ref) Hash64() uint64 {
 	if r.digest == nil {
 		return 0
 	}
-	var h maphash.Hash
-	h.SetSeed(refHashSeed)
-	h.WriteString(string(r.digest.digestName()))
-	h.Write(r.digest.bytes())
-	return h.Sum64()
+	name := string(r.digest.digestName())
+	var buf [64]byte
+	n := copy(buf[:], name)
+	switch d := r.digest.(type) {
+	case sha1Digest:
+		n += copy(buf[n:], d[:])
+	case sha224Digest:
+		n += copy(buf[n:], d[:])
+	case sha256Digest:
+		n += copy(buf[n:], d[:])
+	case otherDigest:
+		if n+int(d.sumLen) <= len(buf) {
+			n += copy(buf[n:], d.sum[:d.sumLen])
+		} else {
+			h1 := maphash.String(refHashSeed, name)
+			h2 := maphash.Bytes(refHashSeed, d.sum[:d.sumLen])
+			return h1 ^ (h2 + 0x9e3779b97f4a7c15 + (h1 << 6) + (h1 >> 2))
+		}
+	}
+	return maphash.Bytes(refHashSeed, buf[:n])
 }
 
 func (r Ref) Sum32() uint32 {

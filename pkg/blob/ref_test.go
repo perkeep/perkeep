@@ -157,6 +157,20 @@ func TestSum64(t *testing.T) {
 	}
 }
 
+func TestHash64(t *testing.T) {
+	var zero Ref
+	if got := zero.Hash64(); got != 0 {
+		t.Errorf("invalid ref Hash64 = %d, want 0", got)
+	}
+	ref := MustParse("sha1-12345678876543210000000000000000000000ff")
+	if got, want := ref.Hash64(), MustParse("sha1-12345678876543210000000000000000000000ff").Hash64(); got != want {
+		t.Errorf("Hash64 is not deterministic: %x != %x", got, want)
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = ref.Hash64() }); n != 0 {
+		t.Errorf("Hash64 allocates %v objects; want 0", n)
+	}
+}
+
 type Foo struct {
 	B Ref `json:"foo"`
 }
