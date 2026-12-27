@@ -48,6 +48,7 @@ import (
 	"perkeep.org/pkg/health"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
@@ -143,6 +144,14 @@ func newFromConfigWithTransport(ld blobserver.Loader, config jsonconfig.Obj, tra
 	}
 	if transport != nil {
 		opts.HTTPClient = &http.Client{Transport: transport}
+	} else {
+		// The SDK's default transport keeps only 10 idle connections per
+		// host, so higher reindex, scrub, or sync concurrency would close
+		// and re-handshake connections.
+		opts.HTTPClient = awshttp.NewBuildableClient().WithTransportOptions(func(t *http.Transport) {
+			t.MaxIdleConns = 100
+			t.MaxIdleConnsPerHost = 64
+		})
 	}
 	// For AWS, any configured hostname (such as "s3-us-west-2.amazonaws.com")
 	// is ignored and the SDK picks the endpoint based on the bucket's region.

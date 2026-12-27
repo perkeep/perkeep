@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"perkeep.org/internal/httputil"
 	"perkeep.org/pkg/blob"
@@ -50,6 +51,28 @@ var (
 )
 
 var ctxbg = context.Background()
+
+func TestDefaultHTTPTransportPool(t *testing.T) {
+	sto, err := newFromConfigWithTransport(nil, jsonconfig.Obj{
+		"aws_access_key":        "key",
+		"aws_secret_access_key": "secret",
+		"bucket":                "bucket",
+		"skipStartupCheck":      true,
+		"cacheSize":             float64(0),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := sto.(*s3Storage).client.Options().HTTPClient
+	bc, ok := hc.(*awshttp.BuildableClient)
+	if !ok {
+		t.Fatalf("HTTPClient = %T; want *awshttp.BuildableClient", hc)
+	}
+	tr := bc.GetTransport()
+	if tr.MaxIdleConnsPerHost < 64 || tr.MaxIdleConns < 100 {
+		t.Errorf("idle conns = %d/%d per host/total; want at least 64/100", tr.MaxIdleConnsPerHost, tr.MaxIdleConns)
+	}
+}
 
 func TestS3(t *testing.T) {
 	testStorage(t, "")
