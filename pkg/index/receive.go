@@ -122,8 +122,20 @@ func (ix *Index) indexBlob(ctx context.Context, br blob.Ref) error {
 	if err != nil {
 		return fmt.Errorf("index: failed to fetch %v for reindexing: %w", br, err)
 	}
-	defer rc.Close()
-	if _, err := blobserver.Receive(ctx, ix, br, rc); err != nil {
+	return ix.indexFetched(ctx, blobserver.FetchedBlob{
+		SizedRef: blob.SizedRef{Ref: br},
+		Body:     rc,
+	})
+}
+
+// indexFetched indexes a blob that blobserver.FetchAhead already fetched,
+// closing its body even if indexing fails.
+func (ix *Index) indexFetched(ctx context.Context, fb blobserver.FetchedBlob) error {
+	if fb.Err != nil {
+		return fmt.Errorf("index: failed to fetch %v for reindexing: %w", fb.SizedRef.Ref, fb.Err)
+	}
+	defer fb.Body.Close()
+	if _, err := blobserver.Receive(ctx, ix, fb.SizedRef.Ref, fb.Body); err != nil {
 		return err
 	}
 	return nil

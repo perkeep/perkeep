@@ -19,14 +19,17 @@ package index
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"perkeep.org/pkg/blob"
+	"perkeep.org/pkg/blobserver"
 	"perkeep.org/pkg/health"
 	"perkeep.org/pkg/sorted"
 	"perkeep.org/pkg/test"
@@ -697,4 +700,76 @@ func TestIntegrityCheckHealth(t *testing.T) {
 			})
 		})
 	}
+}
+
+// slowReindexFetcher adds latency to Fetch so a test can count how many
+// fetches a Reindex has in flight at once.
+type slowReindexFetcher struct {
+	*test.Fetcher
+	mu          sync.Mutex
+	inFlight    int
+	maxInFlight int
+}
+
+func (s *slowReindexFetcher) Fetch(ctx context.Context, br blob.Ref) (io.ReadCloser, uint32, error) {
+	s.mu.Lock()
+	s.inFlight++
+	s.maxInFlight = max(s.maxInFlight, s.inFlight)
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inFlight--
+		s.mu.Unlock()
+	}()
+	select {
+	case <-time.After(time.Second):
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	}
+	return s.Fetcher.Fetch(ctx, br)
+}
+
+func TestReindexFetchAhead(t *testing.T) {
+	t.Setenv("CAMLI_REINDEX_START", "")
+	t.Setenv("CAMLI_REDO_INDEX_ON_RECEIVE", "false")
+	t.Setenv(reindexMaxProcsEnv, "2")
+	t.Setenv(blobserver.FetchAheadEnv, "6")
+	synctest.Test(t, func(t *testing.T) {
+		src := &slowReindexFetcher{Fetcher: new(test.Fetcher)}
+		var blobs []*test.Blob
+		for i := range 8 {
+			b := &test.Blob{Contents: fmt.Sprint("reindex ahead ", i)}
+			b.MustUpload(t, src.Fetcher)
+			blobs = append(blobs, b)
+		}
+		kv := sorted.NewMemoryKeyValue()
+		ix, err := New(kv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ix.Logger = test.NewLogger(t, "")
+		t.Cleanup(func() {
+			if err := ix.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		ix.InitBlobSource(src)
+		if err := ix.Reindex(); err != nil {
+			t.Fatal(err)
+		}
+		for _, b := range blobs {
+			v, err := kv.Get("have:" + b.BlobRef().String())
+			if err != nil || !strings.HasSuffix(v, "|indexed") {
+				t.Errorf("have:%v = %q, %v; want indexed", b.BlobRef(), v, err)
+			}
+		}
+		src.mu.Lock()
+		defer src.mu.Unlock()
+		if src.maxInFlight <= 2 {
+			t.Errorf("%d fetches in flight; want more than the 2 index workers", src.maxInFlight)
+		}
+		if src.maxInFlight > 6 {
+			t.Errorf("%d fetches in flight; want at most 6", src.maxInFlight)
+		}
+	})
 }
