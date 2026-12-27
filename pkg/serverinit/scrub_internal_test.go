@@ -195,3 +195,105 @@ func TestScrubCost(t *testing.T) {
 		}
 	}
 }
+
+// slowScrubStorage adds latency to Fetch so a test can count how many
+// fetches a scrub shard has in flight at once.
+type slowScrubStorage struct {
+	*memory.Storage
+	mu          sync.Mutex
+	inFlight    int
+	maxInFlight int
+}
+
+func (s *slowScrubStorage) Fetch(ctx context.Context, br blob.Ref) (io.ReadCloser, uint32, error) {
+	s.mu.Lock()
+	s.inFlight++
+	s.maxInFlight = max(s.maxInFlight, s.inFlight)
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inFlight--
+		s.mu.Unlock()
+	}()
+	select {
+	case <-time.After(time.Second):
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	}
+	return s.Storage.Fetch(ctx, br)
+}
+
+func TestScrubFetchAhead(t *testing.T) {
+	t.Setenv(blobserver.FetchAheadEnv, "4")
+	synctest.Test(t, func(t *testing.T) {
+		sto := &slowScrubStorage{Storage: new(memory.Storage)}
+		for i := range 6 {
+			if _, err := blobserver.ReceiveString(t.Context(), sto, fmt.Sprintf("scrub ahead %d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mon := health.New()
+		defer mon.Close()
+		s := &scrub{prefix: "/m/", sto: sto}
+		s.check = mon.Register(health.ID("storage.scrub[/m/]", "/m/"), "scrub")
+		s.run = scrubRun{byHash: make(map[string]*blobserver.HashSample), pos: make(map[string]float64)}
+		shard := blob.RefFromString("").HashName() + "-"
+		problem, err := s.scrubShard(t.Context(), shard)
+		if err != nil || problem != "" {
+			t.Fatalf("scrubShard = %q, %v; want no problem and no error", problem, err)
+		}
+		sto.mu.Lock()
+		defer sto.mu.Unlock()
+		if sto.maxInFlight <= 1 {
+			t.Errorf("%d fetches in flight; want overlapping fetches", sto.maxInFlight)
+		}
+		if sto.maxInFlight > 4 {
+			t.Errorf("%d fetches in flight; want at most 4", sto.maxInFlight)
+		}
+	})
+}
+
+// corruptScrubStorage serves wrong bytes for one ref, so a scrub must
+// report it even when results arrive out of order under read-ahead.
+type corruptScrubStorage struct {
+	*memory.Storage
+	bad blob.Ref
+}
+
+func (s *corruptScrubStorage) Fetch(ctx context.Context, br blob.Ref) (io.ReadCloser, uint32, error) {
+	rc, size, err := s.Storage.Fetch(ctx, br)
+	if err != nil || br != s.bad {
+		return rc, size, err
+	}
+	rc.Close()
+	return io.NopCloser(strings.NewReader("corrupt")), 7, nil
+}
+
+func TestScrubFetchAheadBadBlob(t *testing.T) {
+	t.Setenv(blobserver.FetchAheadEnv, "4")
+	synctest.Test(t, func(t *testing.T) {
+		base := new(memory.Storage)
+		var bad blob.Ref
+		for i := range 6 {
+			ref, err := blobserver.ReceiveString(t.Context(), base, fmt.Sprintf("scrub corrupt %d", i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bad = ref.Ref
+		}
+		sto := &corruptScrubStorage{Storage: base, bad: bad}
+		mon := health.New()
+		defer mon.Close()
+		s := &scrub{prefix: "/m/", sto: sto}
+		s.check = mon.Register(health.ID("storage.scrub[/m/]", "/m/"), "scrub")
+		s.run = scrubRun{byHash: make(map[string]*blobserver.HashSample), pos: make(map[string]float64)}
+		shard := bad.HashName() + "-"
+		problem, err := s.scrubShard(t.Context(), shard)
+		if err != nil {
+			t.Fatalf("scrubShard error: %v", err)
+		}
+		if !strings.Contains(problem, "doesn't match its digest") && !strings.Contains(problem, "bytes") {
+			t.Errorf("problem = %q; want it to name to the corrupt blob", problem)
+		}
+	})
+}

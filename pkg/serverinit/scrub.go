@@ -125,12 +125,16 @@ var errShardDone = errors.New("sentinel error: past the shard")
 func (s *scrub) scrubShard(ctx context.Context, shard string) (problem string, err error) {
 	var bad []string
 	n := 0
-	err = blobserver.EnumerateAllFrom(ctx, s.sto, shard, func(sb blob.SizedRef) error {
-		if !strings.HasPrefix(sb.Ref.String(), shard) {
-			return errShardDone
-		}
+	handle := func(sb blob.SizedRef, size uint32, rc io.ReadCloser, fetchErr error) error {
 		n++
-		if p := checkBlob(ctx, s.sto, sb); p != "" {
+		var p string
+		if fetchErr != nil {
+			p = fmt.Sprintf("%v: can't fetch it: %v", sb.Ref, fetchErr)
+		} else {
+			defer rc.Close()
+			p = checkBody(sb, size, rc)
+		}
+		if p != "" {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -139,7 +143,48 @@ func (s *scrub) scrubShard(ctx context.Context, shard string) (problem string, e
 		}
 		s.checked(shard, sb)
 		return nil
-	})
+	}
+	if ahead := blobserver.FetchAheadDepth(); ahead > 0 {
+		enumCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		refs := make(chan blob.SizedRef, 64)
+		enumDone := make(chan struct{})
+		var enumErr error
+		go func() {
+			defer close(enumDone)
+			defer close(refs)
+			enumErr = blobserver.EnumerateAllFrom(enumCtx, s.sto, shard, func(sb blob.SizedRef) error {
+				if !strings.HasPrefix(sb.Ref.String(), shard) {
+					return errShardDone
+				}
+				select {
+				case refs <- sb:
+					return nil
+				case <-enumCtx.Done():
+					return enumCtx.Err()
+				}
+			})
+		}()
+		for fb := range blobserver.FetchAhead(enumCtx, s.sto, refs, ahead) {
+			if cerr := handle(fb.SizedRef, fb.Size, fb.Body, fb.Err); cerr != nil {
+				err = cerr
+				break
+			}
+		}
+		cancel()
+		<-enumDone
+		if err == nil {
+			err = enumErr
+		}
+	} else {
+		err = blobserver.EnumerateAllFrom(ctx, s.sto, shard, func(sb blob.SizedRef) error {
+			if !strings.HasPrefix(sb.Ref.String(), shard) {
+				return errShardDone
+			}
+			rc, size, fetchErr := s.sto.Fetch(ctx, sb.Ref)
+			return handle(sb, size, rc, fetchErr)
+		})
+	}
 	if errors.Is(err, errShardDone) {
 		err = nil
 	}
@@ -160,14 +205,9 @@ func (s *scrub) scrubShard(ctx context.Context, shard string) (problem string, e
 	return fmt.Sprintf("%d of %d blobs are bad: %s%s", len(bad), n, strings.Join(shown, "; "), more), nil
 }
 
-// checkBlob fetches sb from sto and checks that it's sb.Size bytes that
-// match its digest, returning a description of what's wrong if not.
-func checkBlob(ctx context.Context, sto blob.Fetcher, sb blob.SizedRef) string {
-	rc, size, err := sto.Fetch(ctx, sb.Ref)
-	if err != nil {
-		return fmt.Sprintf("%v: can't fetch it: %v", sb.Ref, err)
-	}
-	defer rc.Close()
+// checkBody checks that rc is sb.Size bytes that match sb.Ref's digest.
+// The caller closes rc.
+func checkBody(sb blob.SizedRef, size uint32, rc io.Reader) string {
 	h := sb.Ref.Hash()
 	if h == nil {
 		return fmt.Sprintf("%v: unsupported hash type", sb.Ref)
@@ -212,7 +252,11 @@ func (s *scrub) checked(shard string, sb blob.SizedRef) {
 		r.byHash[hash] = hs
 	}
 	hs.Add(sb.Size)
-	r.pos[shard] = shardPos(shard, sb.Ref)
+	// FetchAhead delivers results in completion order, so a shard's blobs
+	// reach checked out of order and pos must never move backwards.
+	if pos := shardPos(shard, sb.Ref); pos > r.pos[shard] {
+		r.pos[shard] = pos
+	}
 	now := time.Now()
 	report := r.reported.IsZero() || now.Sub(r.reported) >= scrubReportInterval
 	if report {
