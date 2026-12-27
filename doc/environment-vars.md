@@ -189,6 +189,28 @@ files to be ignored by [pkg/client](/pkg/client) when uploading.
   working on the indexing code and retroactively indexing a subset of content
   without forcing a global reindexing.
 
+`CAMLI_REINDEX_START` (string)
+: Blobref to start a full reindex at; blobs sorting before it are skipped.
+  Because a rebuild starts from an empty index, the skipped blobs end up
+  unindexed, so this is only for shortening a profiling run, not resuming an
+  interrupted rebuild.
+
+`PERKEEP_FETCH_AHEAD` (int)
+: Number of blobs to fetch ahead of the consumer during an index rebuild or a
+  storage scrub, keeping that many fetches in flight to hide network latency;
+  results are delivered as fetches complete, in no particular order. Unset,
+  0, or invalid disables read-ahead; values above 256 are capped at 256.
+  The depth counts blobs, not bytes: the memory held is the depth times the
+  sizes of the blobs in flight, so a depth of large blobs can hold arbitrarily
+  much RAM. Scrub runs 4 shards at once, so its in-flight fetches are
+  multiplied by 4. For a full walk over S3 or another cloud storage, set
+  `cacheSize` to 0 on the storage: its default cache buffers each fetched blob
+  whole in memory, so read-ahead would hold that many blobs in RAM.
+
+`PERKEEP_REINDEX_MAX_PROCS` (int)
+: Number of concurrent goroutines used by `perkeepd --reindex` to index blobs.
+  Defaults to the number of CPUs. See also `PERKEEP_FETCH_AHEAD`.
+
 `CAMLI_VAR_DIR` (string)
 : Path used by [pkg/osutil](/pkg/osutil) to override operating system specific
   application storage directory. Generally unused.
@@ -289,8 +311,6 @@ These variables are yet to be documented:
 `CAMLI_MORE_FLAGS` (todo)
 
 `CAMLI_QUIET` (todo)
-
-`CAMLI_REINDEX_START` (todo)
 
 `CAMLI_SERVER` (todo)
 

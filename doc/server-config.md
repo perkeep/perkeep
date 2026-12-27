@@ -281,6 +281,25 @@ lost when the server stops.
 These options select the index backend, not where blobs are stored. The index
 can be rebuilt from the blobs with `perkeepd --reindex`.
 
+### Speeding up a rebuild from cloud storage {#reindex-speed}
+
+A full rebuild walks every blob in order and fetches its contents. On S3 or
+another high-latency storage, that is dominated by GET round-trips rather than
+by listing (which requests 1000 keys at a time). The number of index workers
+defaults to the number of CPUs and can be raised with
+`PERKEEP_REINDEX_MAX_PROCS`; `PERKEEP_FETCH_AHEAD` fetches additional blobs
+ahead of the workers so network latency overlaps with indexing (results
+arrive in completion order). The fetch-ahead depth counts blobs, not bytes
+(capped at 256), so size it for the blobs being walked: it bounds in-flight
+GETs, not memory. See [environment variables](/doc/environment-vars.md) for both.
+
+`storage-s3` (and `storage-b2`) also accept `cacheSize` in their low-level
+`handlerArgs`, defaulting to 32 MiB. During a full walk every blob is read
+once, so that cache only buffers whole blobs in memory and evicts them; set
+`"cacheSize": 0` while rebuilding to avoid the overhead. Keep the default for
+normal serving. For the sync handler, `copierPoolSize` (default 5) controls how
+many blobs are fetched in parallel, bounded by a 32 MiB write budget.
+
 ## Database-related options {#database}
 
 * `dbname`: optional name of the index database if MySQL or PostgreSQL
