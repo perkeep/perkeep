@@ -516,6 +516,19 @@ func ReindexMaxProcs() int {
 	return reindexMaxProcs.v
 }
 
+// reindexMaxProcsEnv overrides the number of reindexing goroutines.
+const reindexMaxProcsEnv = "PERKEEP_REINDEX_MAX_PROCS"
+
+// reindexProcsLocked returns the number of indexing goroutines to run, from
+// the environment if set, or from reindexMaxProcs. Its caller must hold
+// reindexMaxProcs's read lock.
+func reindexProcsLocked() int {
+	if n, err := strconv.Atoi(os.Getenv(reindexMaxProcsEnv)); err == nil && n > 0 {
+		return n
+	}
+	return reindexMaxProcs.v
+}
+
 func (x *Index) WantsReindex() bool   { return x.reindex }
 func (x *Index) WantsKeepGoing() bool { return x.keepGoing }
 
@@ -622,9 +635,10 @@ func (x *Index) Reindex() (retErr error) {
 
 	var nerr atomic.Int64
 
-	blobc := make(chan blob.Ref, 32)
+	blobc := make(chan blob.SizedRef, 32)
 
-	enumCtx := context.Background()
+	enumCtx, cancelEnum := context.WithCancel(context.Background())
+	defer cancelEnum()
 	enumErr := make(chan error, 1)
 	go func() {
 		defer close(blobc)
@@ -641,30 +655,47 @@ func (x *Index) Reindex() (retErr error) {
 			}
 			select {
 			case <-donec:
-				return ctx.Err()
-			case blobc <- sb.Ref:
+				return enumCtx.Err()
+			case blobc <- sb:
 				return nil
 			}
 		})
 	}()
+	indexOne := func(cpu int, br blob.Ref, index func() error) {
+		if verboseReindex {
+			x.printf("reindexer[%d]: indexing blob %v", cpu, br)
+		}
+		if err := index(); err != nil {
+			x.printf("Error reindexing %v: %v", br, err)
+			nerr.Add(1)
+			// TODO: flag (or default?) to stop the EnumerateAll above once
+			// there's any error with reindexing?
+		} else if verboseReindex {
+			x.printf("reindexer[%d]: successfully indexed blob %v", cpu, br)
+		}
+	}
+	procs := max(1, reindexProcsLocked())
+	ahead := blobserver.FetchAheadDepth()
 	var wg sync.WaitGroup
-	for i := 0; i < reindexMaxProcs.v; i++ {
-		cpu := i
-		wg.Go(func() {
-			for br := range blobc {
-				if verboseReindex {
-					x.printf("reindexer[%d]: indexing blob %v", cpu, br)
+	if ahead == 0 {
+		for i := 0; i < procs; i++ {
+			cpu := i
+			wg.Go(func() {
+				for sb := range blobc {
+					indexOne(cpu, sb.Ref, func() error { return x.indexBlob(ctx, sb.Ref) })
 				}
-				if err := x.indexBlob(ctx, br); err != nil {
-					x.printf("Error reindexing %v: %v", br, err)
-					nerr.Add(1)
-					// TODO: flag (or default?) to stop the EnumerateAll above once
-					// there's any error with reindexing?
-				} else if verboseReindex {
-					x.printf("reindexer[%d]: successfully indexed blob %v", cpu, br)
+			})
+		}
+	} else {
+		fetched := blobserver.FetchAhead(enumCtx, x.blobSource, blobc, ahead)
+		for i := 0; i < procs; i++ {
+			cpu := i
+			wg.Go(func() {
+				for fb := range fetched {
+					indexOne(cpu, fb.SizedRef.Ref, func() error { return x.indexFetched(ctx, fb) })
 				}
-			}
-		})
+			})
+		}
 	}
 	enumError := <-enumErr
 	wg.Wait()
