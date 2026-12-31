@@ -65,11 +65,9 @@ func (lh *LocationHelper) permanodeLocation(ctx context.Context,
 	signerID := owner.KeyID() // might be empty
 	pa := permAttr{at: at, signerFilter: owner.RefSet(signerID)}
 	if lh.corpus != nil {
-		var claims []*camtypes.Claim
-		pa.attrs, claims = lh.corpus.permanodeAttrsOrClaims(pn, at, signerID)
-		if claims != nil {
-			pa.claims = claimPtrSlice(claims)
-		}
+		pa.attrs, pa.attrsOK, pa.compactClaims = lh.corpus.permanodeAttrsOrClaims(pn, at, signerID)
+		pa.attrTable = &lh.corpus.claimAttrs
+		pa.corpus = lh.corpus
 	} else {
 		var claims []camtypes.Claim
 		claims, err = lh.index.AppendClaims(ctx, nil, pn, signerID, "")
@@ -130,7 +128,8 @@ type permAttr struct {
 	// permanode attributes from Corpus.PermanodeAttrs
 	// This may be nil if corpus has no cache for the permanode
 	// for the given time, in that case claims must be used.
-	attrs map[string][]string
+	attrs   attrValues
+	attrsOK bool
 
 	// claims of permanode
 	// Populated only when attrs is not valid; using AppendClaims
@@ -138,7 +137,10 @@ type permAttr struct {
 	// Both attrs and claims may be nil if the permanode
 	// does not exist, or all attributes of it are from
 	// signer(s) other than the signerFilter.
-	claims claimsIntf
+	claims        claimsIntf
+	compactClaims []*corpusClaim
+	attrTable     *claimAttrTable
+	corpus        *Corpus
 
 	at           time.Time
 	signerFilter SignerRefSet
@@ -146,12 +148,12 @@ type permAttr struct {
 
 // get returns the value of attr.
 func (pa permAttr) get(attr string) string {
-	if pa.attrs != nil {
-		v := pa.attrs[attr]
-		if len(v) != 0 {
-			return v[0]
-		}
-		return ""
+	if pa.attrsOK {
+		return pa.attrs.first(attr)
+	}
+
+	if pa.compactClaims != nil {
+		return corpusClaimsAttrValue(pa.corpus, pa.attrTable, pa.compactClaims, attr, pa.at, pa.signerFilter)
 	}
 
 	if pa.claims != nil {

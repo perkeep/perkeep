@@ -47,13 +47,6 @@ func (s *dupSkipper) Dup(v string) bool {
 	return false
 }
 
-// claimPtrsAttrValue returns the value of attr from claims,
-// or the empty string if not found.
-// Claims should be sorted by claim.Date.
-func claimPtrsAttrValue(claims []*camtypes.Claim, attr string, at time.Time, signerFilter SignerRefSet) string {
-	return claimsIntfAttrValue(claimPtrSlice(claims), attr, at, signerFilter)
-}
-
 type claimsIntf interface {
 	Len() int
 	Claim(i int) *camtypes.Claim
@@ -63,11 +56,6 @@ type claimSlice []camtypes.Claim
 
 func (s claimSlice) Len() int                    { return len(s) }
 func (s claimSlice) Claim(i int) *camtypes.Claim { return &s[i] }
-
-type claimPtrSlice []*camtypes.Claim
-
-func (s claimPtrSlice) Len() int                    { return len(s) }
-func (s claimPtrSlice) Claim(i int) *camtypes.Claim { return s[i] }
 
 // claimsIntfAttrValue finds the value of an attribute in a list of claims
 // or empty string if not found. claims must be non-nil.
