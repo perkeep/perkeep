@@ -64,6 +64,7 @@ type wsHub struct {
 	schemaChanged  <-chan struct{} // see Index.SubscribeSchemaChanges
 	updatedResults chan *watchedQuery
 	statusUpdate   chan json.RawMessage
+	quit           chan struct{} // closing it stops run; only tests do
 
 	// Tests may change these before the hub has clients.
 	writeTimeout   time.Duration
@@ -83,6 +84,7 @@ func newWebsocketHub(sh *Handler, schemaChanged <-chan struct{}) *wsHub {
 		schemaChanged:  schemaChanged,
 		updatedResults: make(chan *watchedQuery, buffered),
 		statusUpdate:   make(chan json.RawMessage, buffered),
+		quit:           make(chan struct{}),
 		writeTimeout:   writeWait,
 		searchInterval: time.Second,
 	}
@@ -92,6 +94,8 @@ func (h *wsHub) run() {
 	var lastStatusMsg []byte
 	for {
 		select {
+		case <-h.quit:
+			return
 		case st := <-h.statusUpdate:
 			const prefix = `{"tag":"` + statusTag + `","status":`
 			lastStatusMsg = make([]byte, 0, len(prefix)+len(st)+1)

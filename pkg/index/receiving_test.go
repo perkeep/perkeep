@@ -176,7 +176,9 @@ func TestIndexReceived(t *testing.T) {
 // TestSubscribeSchemaChanges checks that a SubscribeSchemaChanges
 // channel gets a signal whenever the index indexes a schema blob,
 // whichever way the blob reached the index, and none otherwise.
-func TestSubscribeSchemaChanges(t *testing.T) {
+func TestSubscribeSchemaChanges(t *testing.T) { synctest.Test(t, synctestSubscribeSchemaChanges) }
+
+func synctestSubscribeSchemaChanges(t *testing.T) {
 	ix := NewMemoryIndex()
 	ix.Logger = test.NewLogger(t, "")
 	src := new(test.Fetcher)
@@ -198,20 +200,13 @@ func TestSubscribeSchemaChanges(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	// do runs a step, and fails the test if it takes longer than 10
-	// seconds. The index must never block sending to a channel that
-	// nobody reads; if it did, the test would hang here.
+	// do runs a step. The index must never block sending to a channel
+	// that nobody reads; if it did, synctest would report the bubble's
+	// deadlock.
 	do := func(what string, f func() error) {
 		t.Helper()
-		errc := make(chan error, 1)
-		go func() { errc <- f() }()
-		select {
-		case err := <-errc:
-			if err != nil {
-				t.Fatalf("%s: %v", what, err)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("%s: still running after 10s", what)
+		if err := f(); err != nil {
+			t.Fatalf("%s: %v", what, err)
 		}
 	}
 	schemaBlob := func(n int) *test.Blob {
@@ -264,6 +259,10 @@ func TestSubscribeSchemaChanges(t *testing.T) {
 // the signal starts sees them. The index prepares a blob without its
 // lock and commits it with the lock held; the test holds the read lock
 // while the index finishes preparing a file, so no signal may come.
+//
+// It doesn't run in a synctest bubble: the indexing goroutine waits for
+// the index's sync.RWMutex, which synctest doesn't count as durably
+// blocked, so the bubble's time wouldn't advance.
 func TestSchemaChangeSignaledAfterCommit(t *testing.T) {
 	ix := NewMemoryIndex()
 	ix.Logger = test.NewLogger(t, "")

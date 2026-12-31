@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -27,8 +28,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -42,7 +43,10 @@ import (
 )
 
 // wsTest is a search handler on an in-memory index with a corpus, for
-// tests of the handler's websocket hub.
+// tests of the handler's websocket hub. The tests run in a synctest
+// bubble: the hub's pauses between searches and the tests' timeouts
+// take no real time, and synctest.Wait returns once the hub has handled
+// what a test has sent it.
 type wsTest struct {
 	t   *testing.T
 	id  *indextest.IndexDeps
@@ -50,6 +54,8 @@ type wsTest struct {
 	seq int
 }
 
+// newWSTest returns a new wsTest. It must be called in a synctest
+// bubble.
 func newWSTest(t *testing.T) *wsTest {
 	idx := index.NewMemoryIndex()
 	idx.Logger = test.NewLogger(t, "")
@@ -61,6 +67,13 @@ func newWSTest(t *testing.T) *wsTest {
 	}
 	h := NewHandler(idx, index.NewOwner(indextest.KeyID, indextest.PubKey.BlobRef()))
 	h.SetCorpus(corpus)
+	// Stop the hub, and let the bubble's other goroutines exit. Once
+	// the hub has stopped, nothing makes a search due again, so each
+	// redoSearch pauses at most twice more.
+	t.Cleanup(func() {
+		close(h.wsHub.quit)
+		time.Sleep(2*h.wsHub.searchInterval + time.Second)
+	})
 	return &wsTest{t: t, id: id, h: h}
 }
 
@@ -87,22 +100,6 @@ func allPermanodes(limit int) *SearchQuery {
 	}
 }
 
-// within runs f, and fails the test if f takes longer than 10 seconds,
-// in case it is stuck for good.
-func within(t *testing.T, what string, f func() error) {
-	t.Helper()
-	errc := make(chan error, 1)
-	go func() { errc <- f() }()
-	select {
-	case err := <-errc:
-		if err != nil {
-			t.Fatalf("%s: %v", what, err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatalf("%s: still waiting after 10s", what)
-	}
-}
-
 // awaitResult is awaitResultOfTag for the tag "q"; see subscribedConn.
 func (wt *wsTest) awaitResult(c *wsConn, want string) {
 	wt.t.Helper()
@@ -111,7 +108,8 @@ func (wt *wsTest) awaitResult(c *wsConn, want string) {
 
 // awaitResultOfTag takes c's unsent messages, as writePump would, until
 // it finds a result for tag that contains want. It returns the messages
-// it took, and fails the test if none matches within 10 seconds.
+// it took, and fails the test if none matches within 10 seconds of the
+// bubble's time.
 func (wt *wsTest) awaitResultOfTag(c *wsConn, tag, want string) (took []outboxMessage) {
 	wt.t.Helper()
 	timeout := time.After(10 * time.Second)
@@ -153,21 +151,8 @@ func outboxOf(c *wsConn) []outboxMessage {
 	return slices.Clone(c.outbox)
 }
 
-// waitForHub waits until the hub has handled what the test has sent it
-// on watchReq, updatedResults and statusUpdate.
-func (wt *wsTest) waitForHub() {
-	h := wt.h.wsHub
-	for len(h.watchReq) > 0 || len(h.updatedResults) > 0 || len(h.statusUpdate) > 0 {
-		runtime.Gosched()
-	}
-	// unregister is unbuffered, so this send returns only once the hub
-	// has finished handling those.
-	h.unregister <- newWSConn(wt.h, nil)
-}
-
 // indexNewPermanode has the index receive a new permanode with a
-// title, and returns it. It fails the test if that takes over 10
-// seconds.
+// title, and returns it.
 func (wt *wsTest) indexNewPermanode() blob.Ref {
 	wt.t.Helper()
 	wt.seq++
@@ -179,10 +164,9 @@ func (wt *wsTest) indexNewPermanode() blob.Ref {
 		if _, err := wt.id.BlobSource.ReceiveBlob(ctx, tb.BlobRef(), tb.Reader()); err != nil {
 			wt.t.Fatal(err)
 		}
-		within(wt.t, fmt.Sprintf("indexing a blob of permanode %d", wt.seq), func() error {
-			_, err := blobserver.Receive(ctx, wt.id.Index, tb.BlobRef(), tb.Reader())
-			return err
-		})
+		if _, err := blobserver.Receive(ctx, wt.id.Index, tb.BlobRef(), tb.Reader()); err != nil {
+			wt.t.Fatalf("indexing a blob of permanode %d: %v", wt.seq, err)
+		}
 	}
 	return pn.BlobRef()
 }
@@ -210,6 +194,10 @@ func hasMarker(msgs []outboxMessage, marker string) bool {
 // their updates. The hub used to wait for a client whose queue was
 // full, so one stalled client could block the index for good.
 func TestStalledWebsocketDoesntLockIndex(t *testing.T) {
+	synctest.Test(t, synctestStalledWebsocketDoesntLockIndex)
+}
+
+func synctestStalledWebsocketDoesntLockIndex(t *testing.T) {
 	wt := newWSTest(t)
 	wt.h.wsHub.searchInterval = 0  // so the last blob's result comes at once
 	stalled := wt.subscribedConn() // never takes from it again
@@ -218,19 +206,15 @@ func TestStalledWebsocketDoesntLockIndex(t *testing.T) {
 	// Give the stalled client more results than the old per-client
 	// queue could hold (256). That used to block the hub on it, and
 	// with it the index and the other clients.
-	within(t, "the hub taking results for the stalled client", func() error {
-		for i := range 600 {
-			wt.putResult(stalled.queries["q"], fmt.Sprint(i))
-		}
-		wt.waitForHub()
-		return nil
-	})
+	for i := range 600 {
+		wt.putResult(stalled.queries["q"], fmt.Sprint(i))
+	}
+	synctest.Wait()
 
 	last := wt.indexNewPermanode()
-	within(t, "a search", func() error {
-		_, err := wt.h.Query(context.Background(), allPermanodes(1))
-		return err
-	})
+	if _, err := wt.h.Query(context.Background(), allPermanodes(1)); err != nil {
+		t.Fatal(err)
+	}
 	wt.awaitResult(reading, last.String())
 }
 
@@ -240,6 +224,10 @@ func TestStalledWebsocketDoesntLockIndex(t *testing.T) {
 // updates, and the slow client gets the newest result when it reads
 // again.
 func TestWebsocketSlowClientGetsLatest(t *testing.T) {
+	synctest.Test(t, synctestWebsocketSlowClientGetsLatest)
+}
+
+func synctestWebsocketSlowClientGetsLatest(t *testing.T) {
 	wt := newWSTest(t)
 	wt.h.wsHub.searchInterval = 10 * time.Millisecond
 	reading := wt.subscribedConn()
@@ -248,6 +236,7 @@ func TestWebsocketSlowClientGetsLatest(t *testing.T) {
 	var last blob.Ref
 	for range 30 {
 		last = wt.indexNewPermanode()
+		time.Sleep(time.Millisecond)
 		if n := len(outboxOf(slow)); n > 2 {
 			t.Fatalf("the hub has %d messages for the slow client; want at most one per tag, 2", n)
 		}
@@ -262,20 +251,22 @@ func TestWebsocketSlowClientGetsLatest(t *testing.T) {
 // TestWebsocketUnsubscribe checks that unsubscribing removes the
 // client's search, and any result of it that hasn't been sent yet, and
 // leaves the client's other searches alone.
-func TestWebsocketUnsubscribe(t *testing.T) {
+func TestWebsocketUnsubscribe(t *testing.T) { synctest.Test(t, synctestWebsocketUnsubscribe) }
+
+func synctestWebsocketUnsubscribe(t *testing.T) {
 	wt := newWSTest(t)
 	wt.h.wsHub.searchInterval = 0 // so r's second result comes at once
 	c := wt.subscribedConn()
 	wt.h.wsHub.watchReq <- watchReq{conn: c, tag: "r", q: allPermanodes(50)}
 	wt.awaitResultOfTag(c, "r", "")
 	wt.putResult(c.queries["q"], "unsent")
-	wt.waitForHub()
+	synctest.Wait()
 	if !hasMarker(outboxOf(c), "unsent") {
 		t.Fatal("the result to drop isn't unsent before unsubscribing")
 	}
 
 	wt.h.wsHub.watchReq <- watchReq{conn: c, tag: "q"} // unsubscribe
-	wt.waitForHub()
+	synctest.Wait()
 	if _, ok := c.queries["q"]; ok {
 		t.Fatal("the hub still has the search of tag q after unsubscribing")
 	}
@@ -294,18 +285,22 @@ func TestWebsocketUnsubscribe(t *testing.T) {
 // sent, whether they were queued before the replacement or arrive
 // after it. An old result could otherwise overwrite a new one.
 func TestWebsocketReplacedQueryResultDropped(t *testing.T) {
+	synctest.Test(t, synctestWebsocketReplacedQueryResultDropped)
+}
+
+func synctestWebsocketReplacedQueryResultDropped(t *testing.T) {
 	wt := newWSTest(t)
 	c := wt.subscribedConn()
 	wt.putResult(c.queries["q"], "before")
-	wt.waitForHub()
+	synctest.Wait()
 	if !hasMarker(outboxOf(c), "before") {
 		t.Fatal("the result to drop isn't unsent before replacing the search")
 	}
 
 	wt.h.wsHub.watchReq <- watchReq{conn: c, tag: "q", q: allPermanodes(10)}
-	wt.waitForHub()
+	synctest.Wait()
 	wt.putResult(&watchedQuery{conn: c, tag: "q"}, "after")
-	wt.waitForHub()
+	synctest.Wait()
 	for _, when := range []string{"before", "after"} {
 		if hasMarker(outboxOf(c), when) {
 			t.Errorf("the hub has an unsent result of the replaced search, from %s", when)
@@ -317,6 +312,10 @@ func TestWebsocketReplacedQueryResultDropped(t *testing.T) {
 // whose redoSearch is running doesn't start another: two would race,
 // and the older result could arrive last.
 func TestWebsocketOneRedoSearchPerQuery(t *testing.T) {
+	synctest.Test(t, synctestWebsocketOneRedoSearchPerQuery)
+}
+
+func synctestWebsocketOneRedoSearchPerQuery(t *testing.T) {
 	wt := newWSTest(t)
 	wt.h.wsHub.searchInterval = time.Hour
 	c := wt.subscribedConn() // its redoSearch has searched, and is pausing
@@ -345,7 +344,9 @@ func redoSearches() int {
 // TestWebsocketMaxQueries checks that the hub closes a client that
 // subscribes to more than maxQueries searches, and that subscribing a
 // tag again doesn't count.
-func TestWebsocketMaxQueries(t *testing.T) {
+func TestWebsocketMaxQueries(t *testing.T) { synctest.Test(t, synctestWebsocketMaxQueries) }
+
+func synctestWebsocketMaxQueries(t *testing.T) {
 	wt := newWSTest(t)
 	c := newWSConn(wt.h, nil)
 	wt.h.wsHub.register <- c
@@ -353,13 +354,13 @@ func TestWebsocketMaxQueries(t *testing.T) {
 		wt.h.wsHub.watchReq <- watchReq{conn: c, tag: fmt.Sprint(i), q: allPermanodes(1)}
 	}
 	wt.h.wsHub.watchReq <- watchReq{conn: c, tag: "0", q: allPermanodes(2)}
-	wt.waitForHub()
+	synctest.Wait()
 	if _, closed := takeAll(c); closed {
 		t.Fatalf("closed at %d subscriptions; want open", maxQueries)
 	}
 
 	wt.h.wsHub.watchReq <- watchReq{conn: c, tag: "one more", q: allPermanodes(1)}
-	wt.waitForHub()
+	synctest.Wait()
 	if _, closed := takeAll(c); !closed {
 		t.Fatalf("open at %d subscriptions; want closed", maxQueries+1)
 	}
@@ -369,12 +370,16 @@ func TestWebsocketMaxQueries(t *testing.T) {
 // subscription that a client's readPump sends after the hub has closed
 // the client: its search would run with no one to send results to.
 func TestWebsocketSubscribeAfterClose(t *testing.T) {
+	synctest.Test(t, synctestWebsocketSubscribeAfterClose)
+}
+
+func synctestWebsocketSubscribeAfterClose(t *testing.T) {
 	wt := newWSTest(t)
 	c := newWSConn(wt.h, nil)
 	wt.h.wsHub.register <- c
 	wt.h.wsHub.unregister <- c
 	wt.h.wsHub.watchReq <- watchReq{conn: c, tag: "q", q: allPermanodes(1)}
-	wt.waitForHub()
+	synctest.Wait()
 	if n := len(c.queries); n != 0 {
 		t.Errorf("the hub added %d searches for a closed client; want 0", n)
 	}
@@ -384,10 +389,14 @@ func TestWebsocketSubscribeAfterClose(t *testing.T) {
 // to a client that connects before there is a status, rather than an
 // empty message: the web UI's JSON.parse throws on one.
 func TestWebsocketNoEmptyFirstMessage(t *testing.T) {
+	synctest.Test(t, synctestWebsocketNoEmptyFirstMessage)
+}
+
+func synctestWebsocketNoEmptyFirstMessage(t *testing.T) {
 	wt := newWSTest(t)
 	c := newWSConn(wt.h, nil)
 	wt.h.wsHub.register <- c
-	wt.waitForHub()
+	synctest.Wait()
 	if n := len(outboxOf(c)); n != 0 {
 		t.Errorf("the hub has %d messages for a client with no status to send; want 0", n)
 	}
@@ -396,11 +405,13 @@ func TestWebsocketNoEmptyFirstMessage(t *testing.T) {
 // TestWebsocketStatus checks that a client that connects gets the last
 // status before its first search result, which the web UI relies on,
 // and that a later status doesn't change one already queued or taken.
-func TestWebsocketStatus(t *testing.T) {
+func TestWebsocketStatus(t *testing.T) { synctest.Test(t, synctestWebsocketStatus) }
+
+func synctestWebsocketStatus(t *testing.T) {
 	wt := newWSTest(t)
 	h := wt.h.wsHub
 	h.statusUpdate <- json.RawMessage(`{"n":1}`)
-	wt.waitForHub()
+	synctest.Wait()
 
 	c := newWSConn(wt.h, nil)
 	h.register <- c
@@ -411,44 +422,13 @@ func TestWebsocketStatus(t *testing.T) {
 	}
 
 	h.statusUpdate <- json.RawMessage(`{"n":2}`)
-	wt.waitForHub()
+	synctest.Wait()
 	if got, want := string(took[0].msg), `{"tag":"_status","status":{"n":1}}`; got != want {
 		t.Errorf("the status taken first is now %s; want %s", got, want)
 	}
 	if out := outboxOf(c); len(out) != 1 || !strings.Contains(string(out[0].msg), `{"n":2}`) {
 		t.Errorf("unsent after the second status: %q; want only that status", out)
 	}
-}
-
-// closeNotifyListener is a net.Listener for tests. Its connections
-// have small socket buffers, so that writes to a client that isn't
-// reading soon block. It closes its closed channel when the server
-// closes a connection.
-type closeNotifyListener struct {
-	net.Listener
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (ln *closeNotifyListener) Accept() (net.Conn, error) {
-	c, err := ln.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	if tc, ok := c.(*net.TCPConn); ok {
-		tc.SetWriteBuffer(4 << 10)
-	}
-	return &closeNotifyConn{Conn: c, ln: ln}, nil
-}
-
-type closeNotifyConn struct {
-	net.Conn
-	ln *closeNotifyListener
-}
-
-func (c *closeNotifyConn) Close() error {
-	c.ln.once.Do(func() { close(c.ln.closed) })
-	return c.Conn.Close()
 }
 
 // TestWebsocketOutbox checks setOutboxMessage, clearOutboxMessage,
@@ -491,30 +471,31 @@ func TestWebsocketOutbox(t *testing.T) {
 // the connection of a websocket client that has stopped reading, once
 // a write to it has waited longer than the hub's write timeout.
 func TestWebsocketStalledClientDisconnected(t *testing.T) {
+	synctest.Test(t, synctestWebsocketStalledClientDisconnected)
+}
+
+func synctestWebsocketStalledClientDisconnected(t *testing.T) {
 	wt := newWSTest(t)
-	wt.h.wsHub.writeTimeout = 100 * time.Millisecond
-	wt.h.wsHub.searchInterval = 0 // a result per blob, so writes block sooner
+	const writeTimeout = 100 * time.Millisecond
+	wt.h.wsHub.writeTimeout = writeTimeout
+	wt.h.wsHub.searchInterval = 0 // a result per blob
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cln := &closeNotifyListener{Listener: ln, closed: make(chan struct{})}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(wt.h.serveWebSocket))
-	srv.Listener = cln
-	srv.Start()
-	defer srv.Close()
-
+	srv := httptest.NewTestServer(t, http.HandlerFunc(wt.h.serveWebSocket))
+	dial := srv.Client().Transport.(*http.Transport).DialContext
 	dialer := websocket.Dialer{
 		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			c, err := new(net.Dialer).DialContext(ctx, network, addr)
-			if tc, ok := c.(*net.TCPConn); ok {
-				tc.SetReadBuffer(4 << 10)
+			c, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
 			}
-			return c, err
+			// The in-memory network's connections buffer without
+			// limit, so a server writing to a client that doesn't
+			// read would never block. Give the client a small buffer.
+			c.(interface{ SetReadBufferSize(int) }).SetReadBufferSize(4 << 10)
+			return c, nil
 		},
 	}
-	ws, _, err := dialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	ws, _, err := dialer.Dial("ws://example.com/", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,25 +504,29 @@ func TestWebsocketStalledClientDisconnected(t *testing.T) {
 	if err := ws.WriteMessage(websocket.TextMessage, []byte(sub)); err != nil {
 		t.Fatal(err)
 	}
-	ws.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, _, err := ws.ReadMessage(); err != nil {
 		t.Fatalf("reading the search's first result: %v", err)
 	}
 
-	// Stop reading. Each blob changes the result, so the server keeps
-	// writing until its writes block. How many blobs that takes
-	// depends on the socket buffer sizes the OS gives us.
-	deadline := time.Now().Add(10 * time.Second)
+	// Stop reading. Each blob changes the result, which grows past
+	// the client's buffer, so the server's writes block, and time
+	// out.
+	for range 20 {
+		wt.indexNewPermanode()
+		time.Sleep(writeTimeout)
+	}
+
+	// Read what the server sent before it closed the connection. A
+	// read that times out instead means it's still open.
+	ws.SetReadDeadline(time.Now().Add(time.Minute))
 	for {
-		select {
-		case <-cln.closed:
-			return
-		default:
-		}
-		if time.Now().After(deadline) {
+		_, _, err := ws.ReadMessage()
+		if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 			t.Fatal("the server hasn't closed the connection of a client that stopped reading")
 		}
-		wt.indexNewPermanode()
+		if err != nil {
+			return
+		}
 	}
 }
 
@@ -549,51 +534,42 @@ func TestWebsocketStalledClientDisconnected(t *testing.T) {
 // are at least the hub's search interval apart, so that a burst of
 // blobs causes only a few searches, and that the last result still
 // includes the last blob.
-func TestWebsocketSearchInterval(t *testing.T) {
+func TestWebsocketSearchInterval(t *testing.T) { synctest.Test(t, synctestWebsocketSearchInterval) }
+
+func synctestWebsocketSearchInterval(t *testing.T) {
 	wt := newWSTest(t)
 	const interval = 100 * time.Millisecond
 	wt.h.wsHub.searchInterval = interval
 	c := wt.subscribedConn()
 
-	// Take results as they come, as writePump does, and count them
-	// until one has the last blob.
-	lastc := make(chan string, 1)
-	counted := make(chan int, 1) // or -1 after 10s without one
-	go func() {
-		n, want := 0, ""
-		var newest []byte
-		for {
-			select {
-			case want = <-lastc:
-			case <-c.wake:
-				out, _ := takeAll(c)
-				for _, m := range out {
-					if m.tag == "q" {
-						n++
-						newest = m.msg
-					}
-				}
-			case <-time.After(10 * time.Second):
-				counted <- -1
-				return
-			}
-			if want != "" && bytes.Contains(newest, []byte(want)) {
-				counted <- n
-				return
+	// Take results as they come, as writePump does, and count them.
+	n := 0
+	var newest []byte
+	take := func() {
+		synctest.Wait()
+		out, _ := takeAll(c)
+		for _, m := range out {
+			if m.tag == "q" {
+				n++
+				newest = m.msg
 			}
 		}
-	}()
+	}
 
+	// Index a blob every tenth of an interval.
 	start := time.Now()
 	var last blob.Ref
 	for range 30 {
 		last = wt.indexNewPermanode()
+		time.Sleep(interval / 10)
+		take()
 	}
-	lastc <- last.String()
-	n := <-counted
+	time.Sleep(interval) // for the search that includes the last blob
+	take()
 	elapsed := time.Since(start)
-	if n < 0 {
-		t.Fatalf("no search result with the last permanode %v", last)
+
+	if !bytes.Contains(newest, []byte(last.String())) {
+		t.Fatalf("the last search result doesn't have the last permanode %v", last)
 	}
 	// One search can start at once, then one per interval.
 	if max := 2 + int(elapsed/interval); n > max {
