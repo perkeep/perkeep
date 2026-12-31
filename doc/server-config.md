@@ -291,6 +291,9 @@ otherwise be files, such as the blobpacked meta index, go in collections of
 their own, named like the MySQL and PostgreSQL databases (see
 `dbname` and `dbUnique` below). Never point two stores at the same
 collection: wiping one, as a reindex does, empties the whole collection.
+Firestore indexes every field by default, but Perkeep never queries by a
+document's `Value` field, so adding single-field index exemptions for the
+`Value` field of its collections saves an index write per row.
 
 These options select the index backend, not where blobs are stored. The index
 can be rebuilt from the blobs with `perkeepd --reindex`.

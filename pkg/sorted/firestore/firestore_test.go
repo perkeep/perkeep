@@ -19,7 +19,11 @@ package firestore
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"fmt"
+	"maps"
 	"os"
+	"strings"
 	"testing"
 
 	"go4.org/jsonconfig"
@@ -118,6 +122,83 @@ func TestFirestoreBatchAndWipe(t *testing.T) {
 	}
 }
 
+// allOf returns the keys and values of kv.
+func allOf(t *testing.T, kv sorted.KeyValue) map[string]string {
+	t.Helper()
+	got := map[string]string{}
+	it := kv.Find("", "")
+	for it.Next() {
+		got[it.Key()] = it.Value()
+	}
+	if err := it.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// TestFirestoreLargeBatch checks that a batch too large for one
+// transaction is written in several, all of it.
+func TestFirestoreLargeBatch(t *testing.T) {
+	kv := newTestKV(t)
+	defer func(old int) { maxCommitBytes = old }(maxCommitBytes)
+	maxCommitBytes = 2 << 10 // a few writes per transaction
+
+	b := kv.BeginBatch()
+	want := map[string]string{}
+	for i := range 50 {
+		k, v := fmt.Sprintf("k%02d", i), strings.Repeat(fmt.Sprint(i%10), 200)
+		b.Set(k, v)
+		want[k] = v
+	}
+	if err := kv.CommitBatch(b); err != nil {
+		t.Fatalf("CommitBatch: %v", err)
+	}
+	if got := allOf(t, kv); !maps.Equal(got, want) {
+		t.Errorf("after a batch of %d keys, %d are stored", len(want), len(got))
+	}
+}
+
+// TestFirestoreInvalidValue checks that values that aren't valid UTF-8,
+// which Firestore can't store as strings, are rejected, and that a
+// batch with one writes none of its other keys.
+func TestFirestoreInvalidValue(t *testing.T) {
+	kv := newTestKV(t)
+	if err := kv.Set("k", "\xff"); !errors.Is(err, errInvalidValue) {
+		t.Errorf("Set of invalid UTF-8 = %v; want errInvalidValue", err)
+	}
+	b := kv.BeginBatch()
+	b.Set("a", "fine")
+	b.Set("b", "\xff")
+	if err := kv.CommitBatch(b); !errors.Is(err, errInvalidValue) {
+		t.Errorf("CommitBatch with invalid UTF-8 = %v; want errInvalidValue", err)
+	}
+	if got := allOf(t, kv); len(got) != 0 {
+		t.Errorf("after a rejected batch, stored %v; want nothing", got)
+	}
+}
+
+// TestFirestoreWipePages checks that Wipe deletes collections of more
+// than one page of documents.
+func TestFirestoreWipePages(t *testing.T) {
+	kv := newTestKV(t)
+	defer func(old int) { wipePageSize = old }(wipePageSize)
+	wipePageSize = 3
+
+	b := kv.BeginBatch()
+	for i := range 10 {
+		b.Set(fmt.Sprintf("k%02d", i), "v")
+	}
+	if err := kv.CommitBatch(b); err != nil {
+		t.Fatalf("CommitBatch: %v", err)
+	}
+	if err := kv.(sorted.Wiper).Wipe(); err != nil {
+		t.Fatalf("Wipe: %v", err)
+	}
+	if got := allOf(t, kv); len(got) != 0 {
+		t.Errorf("after Wipe, %d keys remain", len(got))
+	}
+}
+
 func TestValidKey(t *testing.T) {
 	for _, tt := range []struct {
 		key  string
@@ -137,6 +218,8 @@ func TestValidKey(t *testing.T) {
 		{"have:sha224-00", true},
 		{"recpn|7EFA|rt7976-94-71T86:61:49Z|sha224-2c", true},
 		{"I do not exist", true},
+		{"caf\xc3\xa9", true},
+		{"caf\xe9", false}, // not UTF-8
 	} {
 		if got := validKey(tt.key); got != tt.want {
 			t.Errorf("validKey(%q) = %v; want %v", tt.key, got, tt.want)
