@@ -1,6 +1,6 @@
 # Download Perkeep
 
-The latest release is [0.12 ("Toronto")](https://github.com/perkeep/perkeep/releases/tag/v0.12), released 2025-11-11.
+The latest release is [0.13 ("Squamish")](https://github.com/perkeep/perkeep/releases/tag/v0.13), released 2026-12-31.
 
 Or, using the latest code from git:
 
@@ -19,7 +19,7 @@ have that installed already. Perkeep requires [Go 1.27 or newer](https://golang.
 
 ## Download
 
-Binaries are available at https://github.com/perkeep/perkeep/releases/tag/v0.12 for Linux and Windows. (macOS binaries are omitted from this release due to signing + notarization requirements by macOS which we haven't set up automation for yet)
+Binaries are available at https://github.com/perkeep/perkeep/releases/tag/v0.13 for Linux and Windows. (macOS binaries are omitted from this release due to signing + notarization requirements by macOS which we haven't set up automation for yet)
 
 Containers are available at https://github.com/perkeep/perkeep/pkgs/container/perkeep
 
@@ -48,6 +48,7 @@ list](https://groups.google.com/group/camlistore).
 
 Previous release notes:
 
+-   [0.13 ("Squamish")](/doc/release/0.13), 2026-12-31
 -   [0.12 ("Toronto")](/doc/release/0.12), 2025-11-11
 -   [0.11 ("Seattle")](/doc/release/0.11), 2020-11-11
 -   [0.10 ("Bellingham")](/doc/release/0.10), 2018-05-02
