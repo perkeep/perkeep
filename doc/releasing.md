@@ -19,7 +19,8 @@ there is no release branch, and the `VERSION` file stays `master`.
 
 2.  In [website/content/download.md](/download), update the latest
     release, its date, and the link to its binaries, and add the
-    release to the top of the release notes list.
+    release to the top of the release notes list. Update the latest
+    release on the [home page](/) too, in `website/content/index.html`.
 
 3.  Merge the notes to master, and check that its CI passes.
 
