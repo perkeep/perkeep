@@ -41,8 +41,10 @@ limitations under the License.
 // collection, so two stores sharing one would wipe each other.
 //
 // Firestore document IDs cannot be empty, cannot contain a slash, cannot
-// be "." or "..", and cannot be of the form "__name__". Keys that would be
-// invalid IDs are rejected by Set and are never found by Get.
+// be "." or "..", cannot be of the form "__name__", and must be valid
+// UTF-8, as must string fields. Keys that would be invalid IDs are
+// rejected by Set and are never found by Get, and values that aren't
+// valid UTF-8 are rejected.
 package firestore // import "perkeep.org/pkg/sorted/firestore"
 
 import (
@@ -53,6 +55,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
 	"go4.org/jsonconfig"
@@ -67,9 +70,9 @@ func init() {
 	sorted.RegisterKeyValue("firestore", newKeyValueFromJSONConfig)
 }
 
-// document is the shape of every document in the collection. The field
-// name was chosen by the first version of this package and must not
-// change: existing collections use it.
+// document is the shape of every document in the collection. Its field
+// name is part of the stored format: changing it would make existing
+// collections unreadable.
 type document struct {
 	Value string `firestore:"Value"`
 }
@@ -77,7 +80,20 @@ type document struct {
 var (
 	_ sorted.Wiper = (*keyValue)(nil)
 
-	errInvalidKey = errors.New("firestore: key is not a valid document ID")
+	errInvalidKey   = errors.New("firestore: key is not a valid document ID")
+	errInvalidValue = errors.New("firestore: value is not valid UTF-8")
+)
+
+// Tests may change these.
+var (
+	// maxCommitBytes bounds the estimated size of the writes that
+	// CommitBatch sends in one transaction, under Firestore's 10 MiB
+	// limit on a request.
+	maxCommitBytes = 8 << 20
+
+	// wipePageSize is how many documents Wipe lists and deletes at a
+	// time.
+	wipePageSize = 2000
 )
 
 // maxIteratorResumes bounds how many times in a row an iterator reopens
@@ -129,6 +145,8 @@ func validKey(key string) bool {
 		return false
 	case len(key) >= 4 && strings.HasPrefix(key, "__") && strings.HasSuffix(key, "__"):
 		return false
+	case !utf8.ValidString(key):
+		return false
 	}
 	return true
 }
@@ -160,6 +178,9 @@ func (kv *keyValue) Set(key, value string) error {
 	if !validKey(key) {
 		return fmt.Errorf("%w: %q", errInvalidKey, key)
 	}
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%w: of %q", errInvalidValue, key)
+	}
 	if _, err := kv.coll.Doc(key).Set(context.Background(), document{Value: value}); err != nil {
 		return fmt.Errorf("firestore: set %q: %w", key, err)
 	}
@@ -181,17 +202,20 @@ func (kv *keyValue) BeginBatch() sorted.BatchMutation {
 	return sorted.NewBatchMutation()
 }
 
-// CommitBatch applies the batch with a BulkWriter. The writes are not
-// atomic as a whole, but every write either completes or CommitBatch
-// returns an error.
+// CommitBatch applies the batch in a transaction, so that all of it is
+// written or none of it is, as with the other implementations. The
+// index depends on that: it writes the row saying that a blob is
+// indexed in the same batch as the blob's other rows, and doesn't index
+// a blob with that row again. A batch larger than maxCommitBytes, as
+// from receiving many blobs together, is split into transactions that
+// are committed in turn; if one fails, the ones before it stay written.
 func (kv *keyValue) CommitBatch(bm sorted.BatchMutation) error {
 	b, ok := bm.(interface{ Mutations() []sorted.Mutation })
 	if !ok {
 		return errors.New("firestore: invalid batch type")
 	}
-	// A BulkWriter rejects a second write to the same document, so only
-	// keep the last mutation of each key. The batch's final state is the
-	// same, and the writes are independent anyway.
+	// Only keep the last mutation of each key, writing each document
+	// once. The batch's final state is the same.
 	var (
 		order []string
 		last  = map[string]sorted.Mutation{}
@@ -209,42 +233,50 @@ func (kv *keyValue) CommitBatch(bm sorted.BatchMutation) error {
 			}
 			return fmt.Errorf("%w: %q", errInvalidKey, key)
 		}
+		if !m.IsDelete() && !utf8.ValidString(m.Value()) {
+			return fmt.Errorf("%w: of %q", errInvalidValue, key)
+		}
 		if _, dup := last[key]; !dup {
 			order = append(order, key)
 		}
 		last[key] = m
 	}
-	if len(order) == 0 {
-		return nil
-	}
 
-	bw := kv.client.BulkWriter(context.Background())
-	jobs := make([]*firestore.BulkWriterJob, 0, len(order))
-	for _, key := range order {
-		m := last[key]
-		var (
-			job *firestore.BulkWriterJob
-			err error
-		)
-		if m.IsDelete() {
-			job, err = bw.Delete(kv.coll.Doc(key))
-		} else {
-			job, err = bw.Set(kv.coll.Doc(key), document{Value: m.Value()})
+	ctx := context.Background()
+	// The size of a document's name in a request, less its ID.
+	nameSize := len(kv.coll.Path) + 1
+	for len(order) > 0 {
+		n, size := 0, 0
+		for ; n < len(order); n++ {
+			key := order[n]
+			// Count the document's name, its value, and some for the
+			// write's encoding.
+			s := nameSize + len(key) + len(last[key].Value()) + 64
+			if n > 0 && size+s > maxCommitBytes {
+				break
+			}
+			size += s
 		}
+		keys := order[:n]
+		order = order[n:]
+		err := kv.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+			for _, key := range keys {
+				doc := kv.coll.Doc(key)
+				if m := last[key]; m.IsDelete() {
+					if err := tx.Delete(doc); err != nil {
+						return err
+					}
+				} else if err := tx.Set(doc, document{Value: m.Value()}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		if err != nil {
-			bw.End()
-			return fmt.Errorf("firestore: queuing write of %q: %w", key, err)
-		}
-		jobs = append(jobs, job)
-	}
-	bw.End()
-	var errs []error
-	for i, job := range jobs {
-		if _, err := job.Results(); err != nil {
-			errs = append(errs, fmt.Errorf("firestore: writing %q: %w", order[i], err))
+			return fmt.Errorf("firestore: committing %d writes: %w", len(keys), err)
 		}
 	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func (kv *keyValue) Find(start, end string) sorted.Iterator {
@@ -267,11 +299,18 @@ func (kv *keyValue) Close() error {
 // Wipe deletes every document of the collection.
 func (kv *keyValue) Wipe() error {
 	ctx := context.Background()
+	var after *firestore.DocumentSnapshot // the last document deleted
 	for {
 		// Fetch only the IDs, in pages, and delete each page in bulk.
-		// Select with no field returns documents without any data.
-		docs := kv.coll.Select().Limit(2000).Documents(ctx)
-		snaps, err := docs.GetAll()
+		// Select with no field returns documents without any data. Each
+		// page starts after the last one, rather than at the start of
+		// the collection again, where a query would have to skip the
+		// pages already deleted.
+		q := kv.coll.OrderBy(firestore.DocumentID, firestore.Asc).Select().Limit(wipePageSize)
+		if after != nil {
+			q = q.StartAfter(after)
+		}
+		snaps, err := q.Documents(ctx).GetAll()
 		if err != nil {
 			return fmt.Errorf("firestore: listing documents to wipe: %w", err)
 		}
@@ -294,6 +333,7 @@ func (kv *keyValue) Wipe() error {
 				return fmt.Errorf("firestore: deleting %q: %w", snaps[i].Ref.ID, err)
 			}
 		}
+		after = snaps[len(snaps)-1]
 	}
 }
 
