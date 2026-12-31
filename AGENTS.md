@@ -46,7 +46,8 @@ the package comments and nearby tests for implementation details.
 - `internal/`: private support packages. `pkg/test/`: shared test helpers
   and integration tests. `dev/devcam/`: the development wrapper described
   in [CONTRIBUTING.md](CONTRIBUTING.md).
-- `doc/`: user and developer documentation. `website/`: the website server
+- `doc/`: user and developer documentation; [releasing](doc/releasing.md)
+  describes how to make a release. `website/`: the website server
   and site content; see [website/README.md](website/README.md) for previews.
 
 ## Documentation

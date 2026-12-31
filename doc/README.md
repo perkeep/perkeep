@@ -55,6 +55,7 @@ on the [mailing list](https://groups.google.com/group/camlistore).
 * [JSON Signing](/doc/json-signing/)
 * [Sharing](/doc/sharing.md)
 * [Environment Variables](/doc/environment-vars.md)
+* [Releasing](/doc/releasing.md): how to make a Perkeep release
 
 
 ## Presentations {#presentations}
