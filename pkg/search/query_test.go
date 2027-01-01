@@ -1579,6 +1579,49 @@ func TestQueryParent(t *testing.T) {
 	})
 }
 
+// A parent or child that isn't indexed is a non-match, not an error.
+func TestQueryRelationNotIndexed(t *testing.T) {
+	testQueryTypes(t, memIndexTypes, func(qt *queryTest) {
+		id := qt.id
+
+		missing := blob.RefFromString("unindexed")
+		pdir1 := id.NewDeterministicPermanodeForTest("some_dir_1")
+		pdir2 := id.NewDeterministicPermanodeForTest("some_dir_2")
+		pdir3 := id.NewDeterministicPermanodeForTest("some_dir_3")
+		p1 := id.NewDeterministicPermanodeForTest("1")
+		p2 := id.NewDeterministicPermanodeForTest("2")
+		p3 := id.NewDeterministicPermanodeForTest("3")
+
+		// The missing blob is added first to pdir1 and p1, and last to
+		// pdir2 and p2. pdir3 and p3 don't have it.
+		id.AddAttribute(pdir1, "camliMember", missing.String())
+		id.AddAttribute(missing, "camliMember", p1.String())
+		id.AddAttribute(pdir1, "camliMember", p1.String())
+		id.AddAttribute(pdir2, "camliMember", p2.String())
+		id.AddAttribute(pdir2, "camliMember", missing.String())
+		id.AddAttribute(missing, "camliMember", p2.String())
+		id.AddAttribute(pdir3, "camliMember", p3.String())
+
+		// Make p1, p2, and p3 actually exist. (permanodes without attributes are dead)
+		id.AddAttribute(p1, "x", "x")
+		id.AddAttribute(p2, "x", "x")
+		id.AddAttribute(p3, "x", "x")
+
+		wantRes := func(rc *RelationConstraint, wanted ...blob.Ref) {
+			qt.wantRes(&SearchQuery{
+				Constraint: &Constraint{
+					Permanode: &PermanodeConstraint{Relation: rc},
+				},
+			}, wanted...)
+		}
+		isPermanode := &Constraint{CamliType: "permanode"}
+		wantRes(&RelationConstraint{Relation: "child", Any: isPermanode}, pdir1, pdir2, pdir3)
+		wantRes(&RelationConstraint{Relation: "child", All: isPermanode}, pdir3)
+		wantRes(&RelationConstraint{Relation: "parent", Any: isPermanode}, p1, p2, p3)
+		wantRes(&RelationConstraint{Relation: "parent", All: isPermanode}, p3)
+	})
+}
+
 // tests the algorithm for the Around parameter, when the source of blobs is
 // unsorted, i.e. when the blobs get sorted right after the constraint has been
 // matched, and right before Around is applied.

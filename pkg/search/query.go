@@ -609,6 +609,12 @@ func relationConstraintMatch(rc *RelationConstraint, ctx context.Context, s *sea
 
 		var bm camtypes.BlobMeta
 		bm, err = s.blobMeta(ctx, relRef)
+		if errors.Is(err, os.ErrNotExist) {
+			// Not indexed, so not a match.
+			err = nil
+			anyBad = true
+			return rc.All == nil
+		}
 		if err != nil {
 			return false
 		}
